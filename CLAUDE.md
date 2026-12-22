@@ -11,6 +11,7 @@
   and pipe it through `tools/scramble.py`. Never put the plain text in this repo.
 - `src/web/main.odin`: drawing, HUD, saving, input. `web/index.html`: the canvas shim, sounds (ordered like
   `game.Sound`) and input mapping.
+- `tools/qa-soak.sh`: whole games by scripted players (about a minute); run it after changing any number.
 - `tools/test.sh`, `tools/build.sh` (`--size` for shipping), `tools/pages.sh` (builds `docs/`).
 - The browser pane throttles frames: `memory.exports.qa_advance(secs)` steps and draws, `press(cmd)` sends a
   command (6 is the action), `qa_set(handed, by_you, joined, held)` jumps ahead, `qa_level(upgrade, level)` sets an upgrade,

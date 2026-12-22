@@ -50,6 +50,17 @@ The ending is not in this file, because this repo is public: it is in the vault'
 - Then the run's totals, a van with twenty more cartons, and a new run from nothing.
 - Saves from before this still load.
 
+## QA pass (December 22, 2026)
+
+`tools/qa-soak.sh` plays ten whole games in five styles through real commands, and mashes buttons at random.
+
+- Fixed: with the cartons empty and nothing in hand, the player could wait up to four minutes for the helpers across
+  the road to hand out their last stacks. They now bring them back to the cartons.
+- Every style finishes: 93 to 104 minutes for a keen player, 104 to 116 relaxed, 132 to 150 away half the time, about
+  6 hours without ever answering the phone.
+- For the user: a run is about 6,000 to 11,000 button presses; $24,600 is left with nothing to buy; the longest gap
+  with nobody joining and nothing bought is about four minutes for a keen or relaxed player.
+
 ## Not built yet
 
 Starting over in the middle of a run, picking litter up, music, the "Send feedback" link, a cover and screenshots.

@@ -103,6 +103,7 @@ Game :: struct {
 	pick:        int, // the row chosen on the phone
 	bought:      [len(Upgrade)]Upgrade, // in the order each was first bought
 	bought_n:    int,
+	closing:     bool, // the cartons have run out once
 	reading:     bool, // the last flyer, held up
 	over_t:      f32, // since the last one was handed out
 	time:        f32,
@@ -313,12 +314,12 @@ act :: proc(g: ^Game) {
 			g.held += n
 			sound(g, .Refill)
 		} else {
-			say(g, "Yer hands are full." if g.held >= hand_max(g) else "The others have the rest of them.")
+			say(g, "Yer hands are full." if g.held >= hand_max(g) else "The others are bringing the rest back.")
 		}
 	case g.handed >= TOTAL:
 		say(g, "That was the last one.")
 	case g.held == 0:
-		say(g, "Yer out of flyers. Get more from the cartons." if stock(g) > 0 else "There is one left, in the last carton." if last_waiting(g) else "The others have the rest of them.")
+		say(g, "Yer out of flyers. Get more from the cartons." if stock(g) > 0 else "There is one left, in the last carton." if last_waiting(g) else "The others are bringing the rest back.")
 	}
 }
 
@@ -368,7 +369,7 @@ describe :: proc(g: ^Game) -> string {
 	case facing_cartons(g):
 		if last_waiting(g) {return "There is one left. Take it."}
 		if last_in_hand(g) {return "Empty cartons."}
-		if stock(g) == 0 {return "The others have the rest of them." if g.handed < TOTAL else "Empty cartons."}
+		if stock(g) == 0 {return "The others are bringing the rest back." if g.handed < TOTAL else "Empty cartons."}
 		if g.held >= hand_max(g) {return "Cartons of flyers. Yer hands are full."}
 		return "Take a stack of flyers."
 	case g.handed >= TOTAL:
@@ -378,7 +379,7 @@ describe :: proc(g: ^Game) -> string {
 	case last_in_hand(g):
 		return "The last one. Read it, or hand it to someone."
 	case g.held == 0:
-		return "Out of flyers. The cartons are against the wall." if stock(g) > 0 else "The others have the rest of them."
+		return "Out of flyers. The cartons are against the wall." if stock(g) > 0 else "The others are bringing the rest back."
 	}
 	return ""
 }
@@ -591,18 +592,25 @@ sqrt :: proc(v: f32) -> f32 { 	// Newton's, from a fair guess: nothing here need
 }
 
 update_helpers :: proc(g: ^Game, dt: f32) {
+	// Once the cartons run out, those on this street bring back what they have left and stop fetching, so the
+	// player is not kept waiting while they hand out the last of it.
+	if stock(g) == 0 {g.closing = true}
 	for &h, i in g.helpers {
 		if !h.alive {continue}
 		h.arm = max(0, h.arm - dt)
 		switch h.state {
 		case .To_Cartons:
-			if stock(g) == 0 && h.stack == 0 && h.post >= 0 { // nothing to fetch
+			if (stock(g) == 0 || g.closing) && h.stack == 0 && h.post >= 0 { // nothing to fetch
 				h.state = .To_Post
 				continue
 			}
 			// Each comes to their own place along the cartons.
 			if go(g, &h, CARTON_X + 0.4 + 0.4 * f32(i % 4), CARTON_SPOT_Z, dt) || reached_cartons(&h) {
-				h.stack += min(HELPER_MAX - h.stack, stock(g))
+				if g.closing {
+					h.stack = 0 // back in the cartons
+				} else {
+					h.stack += min(HELPER_MAX - h.stack, stock(g))
+				}
 				h.state = .To_Post if h.post >= 0 else .Leaving
 			}
 		case .To_Post:
@@ -613,7 +621,11 @@ update_helpers :: proc(g: ^Game, dt: f32) {
 			}
 		case .Working:
 			if h.stack == 0 {
-				if stock(g) > 0 {h.state = .To_Cartons}
+				if stock(g) > 0 && !g.closing {h.state = .To_Cartons}
+				continue
+			}
+			if g.closing {
+				h.state = .To_Cartons
 				continue
 			}
 			if h.arm > 0 {continue}

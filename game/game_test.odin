@@ -198,6 +198,21 @@ longest_page :: proc(t: ^testing.T) {
 }
 
 @(test)
+leftovers_come_back :: proc(t: ^testing.T) {
+	// The cartons empty and the player with none: the helpers bring theirs back within half a minute.
+	g := started(77)
+	g.held = 0
+	for q, i in POSTS {g.helpers[i] = {alive = true, x = q.x, z = q.y, post = i, state = .Working, stack = HELPER_MAX}}
+	g.handed = TOTAL - 1 - in_hands(g)
+	g.by_you, g.joined = 5_000, len(POSTS)
+	testing.expect_value(t, stock(g), 0)
+	for _ in 0 ..< 60 * 30 {update(g, DT)}
+	for h in g.helpers {testing.expect_value(t, h.stack, 0)}
+	testing.expect(t, stock(g) > 0 || last_waiting(g))
+	testing.expect_value(t, g.handed + in_hands(g) + boxed(g), TOTAL)
+}
+
+@(test)
 helpers_never_stuck :: proc(t: ^testing.T) {
 	// The player standing in every cell in turn, a helper must still get a stack and get to work.
 	for z in 0 ..< GRID_D {
