@@ -63,6 +63,7 @@ Person :: struct {
 	litter:  f32, // seconds until they drop it, when over 0
 	say:     string,
 	say_t:   f32,
+	last:    bool, // has the last flyer
 	look:    u32, // bits for the drawing: height, hat, bag
 	phase:   f32, // of the walk
 }
@@ -100,6 +101,10 @@ Game :: struct {
 	ringing:     bool,
 	on_phone:    bool,
 	pick:        int, // the row chosen on the phone
+	bought:      [len(Upgrade)]Upgrade, // in the order each was first bought
+	bought_n:    int,
+	reading:     bool, // the last flyer, held up
+	over_t:      f32, // since the last one was handed out
 	time:        f32,
 	arm:         f32, // the player's cooldown, arm_time down to 0
 	people:      [MAX_PEOPLE]Person,
@@ -143,10 +148,13 @@ in_hands :: proc(g: ^Game) -> int {
 	return n
 }
 
-// What is left in the cartons. Worked out, never stored, so no flyer can be lost or made.
-stock :: proc(g: ^Game) -> int {return TOTAL - g.handed - in_hands(g)}
+// What is in the cartons. Worked out, never stored, so no flyer can be lost or made.
+boxed :: proc(g: ^Game) -> int {return TOTAL - g.handed - in_hands(g)}
 
-cartons_left :: proc(g: ^Game) -> int {return (stock(g) + CARTON - 1) / CARTON}
+// What anyone may take from them: all but the last one, which is kept for the player (page.odin).
+stock :: proc(g: ^Game) -> int {return max(0, boxed(g) - 1)}
+
+cartons_left :: proc(g: ^Game) -> int {return (boxed(g) + CARTON - 1) / CARTON}
 
 helping :: proc(g: ^Game) -> int {
 	n := g.away
@@ -204,6 +212,14 @@ press :: proc(g: ^Game, c: Command) {
 	case .Play:
 		if g.on_phone {
 			phone_press(g, c)
+			return
+		}
+		if g.reading {
+			g.reading = false // any button lowers it
+			return
+		}
+		if over(g) {
+			if c == .Action && g.over_t >= OVER_WAIT + OVER_GUARD {again(g)}
 			return
 		}
 	}
@@ -274,7 +290,8 @@ act :: proc(g: ^Game) {
 		if g.arm > 0 {return}
 		g.arm = arm_time(g)
 		for i in t[:n] {
-			if offer(g, &g.people[i], true) {
+			last := last_in_hand(g)
+			if offer(g, &g.people[i], true, last) {
 				g.held -= 1
 				g.by_you += 1
 				count_one(g)
@@ -285,28 +302,38 @@ act :: proc(g: ^Game) {
 	switch {
 	case facing_phone(g):
 		g.on_phone, g.ringing, g.pick, g.message = true, false, 0, ""
+	case facing_cartons(g) && last_waiting(g):
+		g.held, g.reading, g.message = 1, true, ""
+		sound(g, .Take)
+	case last_in_hand(g):
+		g.reading = true
 	case facing_cartons(g):
 		n := min(hand_max(g) - g.held, stock(g))
 		if n > 0 {
 			g.held += n
 			sound(g, .Refill)
 		} else {
-			say(g, "Yer hands are full." if g.held > 0 else "The cartons are empty.")
+			say(g, "Yer hands are full." if g.held >= hand_max(g) else "The others have the rest of them.")
 		}
 	case g.handed >= TOTAL:
 		say(g, "That was the last one.")
 	case g.held == 0:
-		say(g, "Yer out of flyers. Get more from the cartons.")
+		say(g, "Yer out of flyers. Get more from the cartons." if stock(g) > 0 else "There is one left, in the last carton." if last_waiting(g) else "The others have the rest of them.")
 	}
 }
 
 // Holds a flyer out to someone. True when they take it; whoever held it out does the counting.
-offer :: proc(g: ^Game, p: ^Person, mine: bool) -> bool {
+offer :: proc(g: ^Game, p: ^Person, mine: bool, last := false) -> bool {
 	again := p.mood == .Waiting // they asked for another
 	p.asked = true
 	r := roll(g)
 	take := TAKES[g.level[.Line]] if mine else TAKES[0]
 	switch {
+	case last:
+		p.flyer, p.mine, p.last = true, true, true
+		p.mood, p.t = .Carrying, 0.6
+		sound(g, .Take)
+		return true
 	case again || r < take:
 		p.flyer, p.mine = true, mine
 		if again {
@@ -339,13 +366,19 @@ describe :: proc(g: ^Game) -> string {
 	case facing_phone(g):
 		return "The phone is ringing. Answer it." if g.ringing else "A phone box. Pick up the phone."
 	case facing_cartons(g):
-		if stock(g) == 0 {return "Empty cartons."}
+		if last_waiting(g) {return "There is one left. Take it."}
+		if last_in_hand(g) {return "Empty cartons."}
+		if stock(g) == 0 {return "The others have the rest of them." if g.handed < TOTAL else "Empty cartons."}
 		if g.held >= hand_max(g) {return "Cartons of flyers. Yer hands are full."}
 		return "Take a stack of flyers."
 	case g.handed >= TOTAL:
 		return "That was the last one."
+	case last_waiting(g):
+		return "There is one left, in the last carton."
+	case last_in_hand(g):
+		return "The last one. Read it, or hand it to someone."
 	case g.held == 0:
-		return "Out of flyers. The cartons are against the wall."
+		return "Out of flyers. The cartons are against the wall." if stock(g) > 0 else "The others have the rest of them."
 	}
 	return ""
 }
@@ -354,7 +387,7 @@ describe :: proc(g: ^Game) -> string {
 
 update :: proc(g: ^Game, dt: f32) {
 	if g.phase == .Play {
-		g.time += dt
+		if g.handed >= TOTAL {g.over_t += dt} else {g.time += dt}
 		g.arm = max(0, g.arm - dt)
 		if g.message_t > 0 {
 			g.message_t -= dt
@@ -460,6 +493,10 @@ drop :: proc(g: ^Game, p: ^Person) {
 }
 
 finish_reading :: proc(g: ^Game, p: ^Person) {
+	if p.last { 	// looks at you, and goes on their way
+		p.mood, p.react, p.t = .Reacting, .Look_Back, 1.8
+		return
+	}
 	chance: f32 = 0
 	if p.mine {
 		chance = JOINS[g.level[.Convincing]] if g.joined > 0 else 1 if g.by_you >= FIRST_JOIN else 0
@@ -559,6 +596,10 @@ update_helpers :: proc(g: ^Game, dt: f32) {
 		h.arm = max(0, h.arm - dt)
 		switch h.state {
 		case .To_Cartons:
+			if stock(g) == 0 && h.stack == 0 && h.post >= 0 { // nothing to fetch
+				h.state = .To_Post
+				continue
+			}
 			// Each comes to their own place along the cartons.
 			if go(g, &h, CARTON_X + 0.4 + 0.4 * f32(i % 4), CARTON_SPOT_Z, dt) || reached_cartons(&h) {
 				h.stack += min(HELPER_MAX - h.stack, stock(g))
@@ -619,27 +660,49 @@ reached_cartons :: proc(h: ^Helper) -> bool {
 
 // --- Saving ----------------------------------------------------------------------------------
 
-SAVE_VERSION :: 2
+SAVE_VERSION :: 3
 Save :: struct {
 	version, handed, by_you, joined, held, litter: i32,
 	time:                                         f32,
 	// Version 1, before the phone, ends here.
 	spent:                                        i32,
 	level:                                        [Upgrade]u8,
+	// Version 2 ends here.
+	bought:                                       [len(Upgrade)]u8, // an Upgrade plus one; 0 for none
 }
 SAVE_1_SIZE :: 28
+SAVE_2_SIZE :: 44
 
 to_save :: proc(g: ^Game) -> (s: Save) {
 	s = {version = SAVE_VERSION, handed = i32(g.handed), by_you = i32(g.by_you), joined = i32(g.joined), held = i32(g.held), litter = i32(min(g.litter_n, 1 << 30)), time = g.time, spent = i32(g.spent)}
 	for u in Upgrade {s.level[u] = u8(g.level[u])}
+	for u, i in g.bought[:g.bought_n] {s.bought[i] = u8(u) + 1}
 	return
 }
 
 // A new game carrying a save's counts, from the size bytes read back over an empty Save. Helpers come back to
 // the street and to the others. False leaves g alone.
 from_save :: proc(g: ^Game, s: Save, seed: u64, size := size_of(Save)) -> bool {
-	if !(s.version == 1 && size == SAVE_1_SIZE || s.version == SAVE_VERSION && size == size_of(Save)) {return false}
+	switch s.version {
+	case 1:
+		if size != SAVE_1_SIZE {return false}
+	case 2:
+		if size != SAVE_2_SIZE {return false}
+	case SAVE_VERSION:
+		if size != size_of(Save) {return false}
+	case:
+		return false
+	}
+	seen: bit_set[Upgrade]
 	for u in Upgrade {if int(s.level[u]) > CATALOGUE[u].levels {return false}}
+	if s.version == SAVE_VERSION {
+		for b in s.bought {
+			if b == 0 {break}
+			if int(b) > len(Upgrade) || Upgrade(b - 1) in seen {return false}
+			seen += {Upgrade(b - 1)}
+		}
+		for u in Upgrade {if (s.level[u] > 0) != (u in seen) {return false}}
+	}
 	if s.handed < 0 || s.handed > TOTAL || s.by_you < 0 || s.by_you > s.handed || s.spent < 0 || s.spent > s.handed {return false}
 	if s.joined < 0 || s.joined > s.handed || s.held < 0 || int(s.held) > STACKS[s.level[.Stack]] || s.handed + s.held > TOTAL {return false}
 	if s.litter < 0 || !(s.time >= 0 && s.time < 1e9) {return false}
@@ -648,8 +711,14 @@ from_save :: proc(g: ^Game, s: Save, seed: u64, size := size_of(Save)) -> bool {
 	g.spent = int(s.spent)
 	for u in Upgrade {
 		g.level[u] = int(s.level[u])
-		if unlocked(g, u) && s.version == SAVE_VERSION {g.rung += {u}} // heard already
+		if unlocked(g, u) && s.version > 1 {g.rung += {u}} // heard already
 	}
+	if s.version == SAVE_VERSION {
+		for b in s.bought {if b > 0 {add_bought(g, Upgrade(b - 1))}}
+	} else {
+		for u in Upgrade {if g.level[u] > 0 {add_bought(g, u)}} // the order was not kept
+	}
+	if g.handed >= TOTAL {g.over_t = OVER_WAIT}
 	here := min(g.joined, len(POSTS))
 	for i in 0 ..< here {
 		q := POSTS[i]

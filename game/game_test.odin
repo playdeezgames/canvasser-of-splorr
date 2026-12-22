@@ -31,10 +31,13 @@ play :: proc(g: ^Game, secs, gap: f32, buying := false) {
 			}
 		}
 		switch {
-		case g.held == 0 && stock(g) > 0 && g.facing != .North:
+		case g.reading:
+			press(g, .Action)
+			wait = 2
+		case g.held == 0 && (stock(g) > 0 || last_waiting(g)) && g.facing != .North:
 			press(g, .Turn_Left)
 			wait = gap
-		case g.facing == .North && g.held == 0 && stock(g) > 0:
+		case g.facing == .North && g.held == 0 && (stock(g) > 0 || last_waiting(g)):
 			press(g, .Action)
 			wait = gap
 		case g.facing != .South:
@@ -50,7 +53,7 @@ play :: proc(g: ^Game, secs, gap: f32, buying := false) {
 @(test)
 start_state :: proc(t: ^testing.T) {
 	g := new_game(7)
-	testing.expect_value(t, g.held + stock(&g), TOTAL)
+	testing.expect_value(t, g.held + boxed(&g), TOTAL)
 	testing.expect_value(t, cartons_left(&g), CARTONS)
 	n := 0
 	for p in g.people {if p.alive {n += 1}}
@@ -64,7 +67,7 @@ no_flyer_lost_or_made :: proc(t: ^testing.T) {
 	for _ in 0 ..< 20 {
 		play(g, 30, 0.5)
 		testing.expect(t, stock(g) >= 0)
-		testing.expect_value(t, g.handed + in_hands(g) + stock(g), TOTAL)
+		testing.expect_value(t, g.handed + in_hands(g) + boxed(g), TOTAL)
 		testing.expect(t, g.by_you <= g.handed)
 	}
 	testing.expect(t, g.by_you > 100, "ten minutes hands out more than two stacks")
@@ -116,7 +119,10 @@ nobody_asked_twice :: proc(t: ^testing.T) {
 runs_out_exactly :: proc(t: ^testing.T) {
 	g := started(9)
 	g.handed, g.by_you, g.joined, g.away = TOTAL - 400, 500, 8, 3
-	for u in Upgrade {g.level[u] = CATALOGUE[u].levels}
+	for u in Upgrade {
+		g.level[u] = CATALOGUE[u].levels
+		add_bought(g, u)
+	}
 	for _ in 0 ..< 1200 {
 		play(g, 1, 0.5)
 		testing.expect(t, g.handed <= TOTAL && stock(g) >= 0)
@@ -127,6 +133,68 @@ runs_out_exactly :: proc(t: ^testing.T) {
 	testing.expect_value(t, describe(g), "That was the last one.")
 	play(g, 30, 0.5)
 	testing.expect_value(t, g.handed, TOTAL)
+	testing.expect(t, over(g))
+}
+
+@(test)
+the_last_one :: proc(t: ^testing.T) {
+	g := started(23)
+	g.handed, g.by_you, g.joined, g.away, g.held = TOTAL - 1, 900, 9, 9, 0
+	g.level[.Plane] = 1
+	add_bought(g, .Plane)
+	for _ in 0 ..< 600 {update(g, DT)} // nobody else may take it
+	testing.expect_value(t, g.handed, TOTAL - 1)
+	testing.expect_value(t, cartons_left(g), 1)
+	g.facing = .North
+	press(g, .Action)
+	testing.expect(t, g.reading && last_in_hand(g))
+	testing.expect_value(t, boxed(g), 0)
+	lines: [PAGE_MAX]string
+	n := page(g, &lines)
+	testing.expect_value(t, n, 7)
+	for l in lines[:n] {
+		testing.expect(t, len(l) > 5 && len(l) < 40)
+		for ch in l {testing.expect(t, ch >= ' ' && ch <= '~')}
+	}
+	press(g, .Forward) // lowers it and does nothing else
+	testing.expect(t, !g.reading && g.pz == 1)
+
+	// Kept through a save while still in hand.
+	h: Game
+	testing.expect(t, from_save(&h, to_save(g), 4))
+	testing.expect(t, last_in_hand(&h))
+
+	g.facing = .South
+	for &p in g.people {p = {}}
+	press(g, .Action) // nobody there: reads it again
+	testing.expect(t, g.reading)
+	press(g, .Action)
+	g.people[0] = {alive = true, x = 6.5, z = 2.5, lane = 2.5, dir = 1, speed = 1}
+	press(g, .Action)
+	testing.expect_value(t, g.handed, TOTAL) // the last one is never refused
+	testing.expect(t, !over(g))
+	for _ in 0 ..< 60 * OVER_WAIT + 5 {update(g, DT)}
+	testing.expect(t, over(g))
+	press(g, .Action) // too soon
+	testing.expect_value(t, g.handed, TOTAL)
+	testing.expect(t, from_save(&h, to_save(g), 4))
+	testing.expect(t, over(&h))
+	for _ in 0 ..< 120 {update(g, DT)}
+	press(g, .Action)
+	testing.expect_value(t, g.handed, 0)
+	testing.expect_value(t, g.level[.Plane], 0)
+	testing.expect(t, g.phase == .Play)
+}
+
+@(test)
+longest_page :: proc(t: ^testing.T) {
+	g := started(2)
+	g.joined = 1
+	for i in 0 ..< len(Upgrade) {add_bought(g, Upgrade(len(Upgrade) - 1 - i))}
+	lines: [PAGE_MAX]string
+	testing.expect_value(t, page(g, &lines), PAGE_MAX)
+	testing.expect_value(t, lines[5], page_line(PAGE_UPGRADES + int(Upgrade.Plane))) // the order they were bought in
+	testing.expect_value(t, page_line(PAGE_MAX), "")
 }
 
 @(test)
@@ -161,7 +229,7 @@ saves :: proc(t: ^testing.T) {
 	testing.expect(t, from_save(&h, s, 99))
 	testing.expect_value(t, h.handed, g.handed)
 	testing.expect_value(t, helping(&h), g.joined)
-	testing.expect_value(t, h.handed + in_hands(&h) + stock(&h), TOTAL)
+	testing.expect_value(t, h.handed + in_hands(&h) + boxed(&h), TOTAL)
 	bad := s
 	bad.handed = TOTAL + 1
 	testing.expect(t, !from_save(&h, bad, 1))
@@ -182,10 +250,19 @@ saves :: proc(t: ^testing.T) {
 @(test)
 old_saves :: proc(t: ^testing.T) {
 	testing.expect_value(t, offset_of(Save, spent), SAVE_1_SIZE)
+	testing.expect_value(t, (offset_of(Save, bought) + 3) / 4 * 4, SAVE_2_SIZE)
 	h: Game
 	testing.expect(t, from_save(&h, {version = 1, handed = 300, by_you = 250, joined = 2, held = 20, time = 60}, 5, SAVE_1_SIZE))
 	testing.expect_value(t, cash(&h), 300)
 	testing.expect(t, !from_save(&h, {version = 1, handed = 300}, 5, size_of(Save)))
+	two := Save{version = 2, handed = 900, by_you = 700, joined = 3, held = 90, spent = 100}
+	two.level[.Stack], two.level[.Line] = 1, 1
+	testing.expect(t, from_save(&h, two, 5, SAVE_2_SIZE))
+	testing.expect_value(t, h.bought_n, 2)
+	three := to_save(&h)
+	testing.expect(t, from_save(&h, three, 5))
+	three.bought[1] = three.bought[0]
+	testing.expect(t, !from_save(&h, three, 5))
 }
 
 @(test)

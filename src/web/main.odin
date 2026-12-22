@@ -80,7 +80,6 @@ main :: proc() {
 		state = game.new_game(seed())
 	}
 	focal = (W / 2) / math.tan(f32(FOV_DEG) * math.PI / 360)
-	pitch_cos, pitch_sin = math.cos(f32(PITCH_DEG) * math.PI / 180), math.sin(f32(PITCH_DEG) * math.PI / 180)
 }
 
 save :: proc() {
@@ -167,6 +166,7 @@ qa_level :: proc "c" (which, level: i32) {
 
 tick :: proc(dt: f32) {
 	anim += dt
+	ease_down(dt)
 	game.update(&state, dt)
 	for s in game.take_sounds(&state) {play_sound(i32(s))}
 	save_t += dt
@@ -186,7 +186,18 @@ step :: proc(dt: f64, c: runtime.Context) -> bool {
 
 dir_v :: proc(d: game.Dir) -> V3 {return {f32(game.DIR_DX[d]), 0, f32(game.DIR_DZ[d])}}
 
+// Facing the cartons the player looks down at them, so the low ones can be seen. down eases between 0 and 1.
+DOWN_DEG :: 27
+down: f32
+
+ease_down :: proc(dt: f32) {
+	to: f32 = 1 if state.phase == .Play && game.facing_cartons(&state) else 0
+	down += clamp(to - down, -dt * 5, dt * 5)
+}
+
 make_cam :: proc(g: ^game.Game) -> Cam {
+	pitch := (PITCH_DEG + (DOWN_DEG - PITCH_DEG) * down * down * (3 - 2 * down)) * math.PI / 180
+	pitch_cos, pitch_sin = math.cos(pitch), math.sin(pitch)
 	f := dir_v(g.facing)
 	return {V3{f32(g.px) + 0.5, EYE, f32(g.pz) + 0.5} - f * BACK, f, dir_v(game.turn(g.facing, 1))}
 }
@@ -410,7 +421,11 @@ draw_cartons :: proc() {
 	rgb: u32 = HILITE if faced else CARD
 	// Columns far to near from the camera, each from the bottom up.
 	cols := [CARTON_COLS]int{0, 1, 2, 3, 4}
-	mid :: proc(c: int) -> f32 {return f32(game.CARTON_X) + (f32(c) + 0.5) * CARTON_W}
+	// The very last one stands in the middle, where it is faced from either cell.
+	mid :: proc(c: int) -> f32 {
+		at := 2 if game.boxed(&state) == 1 else c
+		return f32(game.CARTON_X) + (f32(at) + 0.5) * CARTON_W
+	}
 	for i in 1 ..< CARTON_COLS {
 		for j := i; j > 0 && abs(mid(cols[j]) - cam.pos.x) > abs(mid(cols[j - 1]) - cam.pos.x); j -= 1 {
 			cols[j], cols[j - 1] = cols[j - 1], cols[j]
@@ -594,7 +609,7 @@ draw_scene :: proc() {
 		things[j + 1] = k
 	}
 	lit: [4]int
-	lit_n := game.targets(g, &lit) if g.phase == .Play && !g.on_phone else 0
+	lit_n := game.targets(g, &lit) if g.phase == .Play && !g.on_phone && !g.reading else 0
 	for t in things[:n] {
 		switch t.kind {
 		case .Cartons:
@@ -612,7 +627,7 @@ draw_scene :: proc() {
 		}
 	}
 	draw_falling()
-	if g.phase == .Play && !g.on_phone {
+	if g.phase == .Play && !g.on_phone && !g.reading && !game.over(g) {
 		// Nearest first; a line that would land on another goes under it, and past four it is not drawn.
 		said_n = 0
 		#reverse for t in things[:n] {if t.kind == .Person {draw_speech(&g.people[t.i])}}
@@ -680,6 +695,40 @@ text :: proc(x, y: f32, s: string, rgb: u32 = TEXT, scale: i32 = 1, centered := 
 	draw_text(x, y, s, rgb, scale, centered)
 }
 
+// The last flyer, held up to read.
+draw_page :: proc() {
+	lines: [game.PAGE_MAX]string
+	n := game.page(&state, &lines)
+	top := 100 - (f32(n) * 9 + 24) / 2
+	bottom := 200 - top
+	pts := [8]f32{58, top, 262, top, 262, bottom, 58, bottom}
+	poly(&pts[0], 4, BG, 1, PAPER, false)
+	text(W / 2, top + 14, lines[0], HILITE, 1, true)
+	line(68, top + 18.5, 252, top + 18.5, DIM)
+	buf: [64]u8
+	y := top + 30
+	for l, i in lines[1:n] {
+		num := fmt.bprintf(buf[:], "%d.", i + 1)
+		text(88 - f32(len(num)) * 5, y, num, DIM)
+		text(92, y, l)
+		y += 9
+	}
+}
+
+draw_over :: proc() {
+	g := &state
+	fill_band(44, 118)
+	a, b: [16]u8
+	buf: [64]u8
+	text(W / 2, 66, "100,000 FLYERS", HILITE, 2, true)
+	text(W / 2, 86, fmt.bprintf(buf[:], "You handed out %s of them yerself.", game.commas(a[:], g.by_you)), TEXT, 1, true)
+	text(W / 2, 98, fmt.bprintf(buf[:], "%s %s joined in.", game.commas(b[:], g.joined), "person" if g.joined == 1 else "people"), HELPER, 1, true)
+	mins := int(g.time / 60)
+	text(W / 2, 110, fmt.bprintf(buf[:], "It took %d:%02d:%02d.", mins / 60, mins % 60, int(g.time) % 60), TEXT, 1, true)
+	text(W / 2, 128, "A van has just pulled up with twenty more cartons.", DIM, 1, true)
+	text(W / 2, 148, "Press Select to go again" if remote else "Press Space or click to go again", HILITE, 1, true)
+}
+
 draw_hud :: proc() {
 	g := &state
 	buf: [64]u8
@@ -712,6 +761,14 @@ draw_hud :: proc() {
 			text(W / 2, 150, "Press Space or click to continue" if g.handed > 0 else "Press Space or click to start", HILITE, 1, true)
 			text(W / 2, 170, "About: press I or click here", DIM, 1, true)
 		}
+		return
+	}
+	if game.over(g) {
+		draw_over()
+		return
+	}
+	if g.reading {
+		draw_page()
 		return
 	}
 	draw_held()

@@ -71,8 +71,14 @@ buy :: proc(g: ^Game, u: Upgrade) -> bool {
 	if !for_sale(g, u) || cash(g) < price(g, u) {return false}
 	g.spent += price(g, u)
 	g.level[u] += 1
+	if g.level[u] == 1 {add_bought(g, u)}
 	sound(g, .Buy)
 	return true
+}
+
+add_bought :: proc(g: ^Game, u: Upgrade) {
+	g.bought[g.bought_n] = u
+	g.bought_n += 1
 }
 
 is_phone_cell :: proc(x, z: int) -> bool {return x == PHONE_X && z == 0}

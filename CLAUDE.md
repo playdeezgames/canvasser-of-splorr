@@ -7,6 +7,8 @@
 - `game/`: all rules and state, no JS. The clock and the seed come in from outside. `game_test.odin` is
   `#+build !js`; its `pacing` test prints how long a run takes.
 - `game/upgrades.odin`: money, the phone and the catalogue; the numbers to tune are at the top.
+- `game/page.odin`, `game/page_text.odin`: the last flyer. The text is scrambled; to change it, edit the vault's copy
+  and pipe it through `tools/scramble.py`. Never put the plain text in this repo.
 - `src/web/main.odin`: drawing, HUD, saving, input. `web/index.html`: the canvas shim, sounds (ordered like
   `game.Sound`) and input mapping.
 - `tools/test.sh`, `tools/build.sh` (`--size` for shipping), `tools/pages.sh` (builds `docs/`).

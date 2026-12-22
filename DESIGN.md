@@ -41,7 +41,15 @@ The ending is not in this file, because this repo is public: it is in the vault'
   every three to five minutes and finishes in about 1 hour 36 minutes. A person will take longer.
 - Saves from before the phone still load; everything handed out so far counts as money.
 
+## The last flyer (December 22, 2026; built at the user's "Build it", the details are Claude's)
+
+- Everyone else runs out one short of 100,000. The last one waits in the last carton for the player, who reads
+  it, can read it again, and then has to hand it out. Nobody refuses that one.
+- What it says is scrambled in `game/page_text.odin` (made by `tools/scramble.py`), so that reading the source does
+  not spoil it. The plain text and how it is put together are in the vault.
+- Then the run's totals, a van with twenty more cartons, and a new run from nothing.
+- Saves from before this still load.
+
 ## Not built yet
 
-The last flyer (today the game just says "That was the last one."), starting over, picking litter up, music, the
-"Send feedback" link, a cover and screenshots.
+Starting over in the middle of a run, picking litter up, music, the "Send feedback" link, a cover and screenshots.
