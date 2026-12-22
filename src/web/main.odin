@@ -47,6 +47,8 @@ FAR_PERSON :: 0x5c9c70
 HELPER :: 0xc8a2ff
 CARD :: 0xf2c14e
 PAPER :: 0xffffff
+PHONE :: 0x5ac8fa
+PHONE_DIM :: 0x2f7ea3
 LITTER :: 0x9fb5a6
 HILITE :: 0xffffff
 TEXT :: 0xd8f5dc
@@ -66,6 +68,7 @@ focal: f32
 pitch_cos, pitch_sin: f32
 remote: bool
 save_t: f32
+anim: f32 // seconds, for the ringing phone and what falls from the plane
 
 seed :: proc() -> u64 {return u64(time.now()._nsec)}
 
@@ -73,7 +76,7 @@ main :: proc() {
 	ctx = context
 	remote = bool(remote_mode())
 	s: game.Save
-	if load_state(&s, size_of(s)) != size_of(s) || !game.from_save(&state, s, seed()) {
+	if n := load_state(&s, size_of(s)); n <= 0 || !game.from_save(&state, s, seed(), int(n)) {
 		state = game.new_game(seed())
 	}
 	focal = (W / 2) / math.tan(f32(FOV_DEG) * math.PI / 360)
@@ -118,7 +121,7 @@ qa_advance :: proc "c" (secs: f32) {
 	draw()
 }
 
-// QA: 1 when someone is in reach; and the counts: 0 handed, 1 by the player, 2 joined, 3 held, 4 away.
+// QA: 1 when someone is in reach; and the counts: 0 handed, 1 by the player, 2 joined, 3 held, 4 away, 5 cash.
 @(export)
 qa_target :: proc "c" () -> i32 {
 	context = ctx
@@ -138,6 +141,8 @@ qa_count :: proc "c" (which: i32) -> i32 {
 		return i32(state.held)
 	case 4:
 		return i32(state.away)
+	case 5:
+		return i32(game.cash(&state))
 	}
 	return -1
 }
@@ -152,7 +157,16 @@ qa_set :: proc "c" (handed, by_you, joined, held: i32) -> b32 {
 	return b32(ok)
 }
 
+// QA: sets one upgrade's level (in Upgrade order), without paying.
+@(export)
+qa_level :: proc "c" (which, level: i32) {
+	context = ctx
+	u := game.Upgrade(clamp(which, 0, i32(max(game.Upgrade))))
+	state.level[u] = clamp(int(level), 0, game.CATALOGUE[u].levels)
+}
+
 tick :: proc(dt: f32) {
+	anim += dt
 	game.update(&state, dt)
 	for s in game.take_sounds(&state) {play_sound(i32(s))}
 	save_t += dt
@@ -304,6 +318,84 @@ draw_shops :: proc(wz, dir: f32) {
 		rect(x + 0.2, x + 3.8, 2.5, 3.0, wz, WALL_DIM) // the sign, with nothing on it
 		for w in 0 ..< 2 {rect(x + 0.6 + f32(w) * 1.7, x + 1.6 + f32(w) * 1.7, 3.4, 4.2, wz, WALL_DIM)}
 		n += 1
+	}
+}
+
+// The places the pavement can be: a bus stop at the kerb, a station clock over the far shops, and a stadium
+// at the end of the street. Each stays when the next arrives.
+draw_stadium :: proc() {
+	if state.level[.Place] < 3 {return}
+	x: f32 = 42
+	if cam.f.x <= 0 {return} // at the east end of the street
+	for z in ([?]f32{1.5, 10.5}) {
+		draw_world_box({x + 4, 0, z - 0.2}, {x + 4.3, 9, z + 0.2}, 1, WALL_LINE)
+		draw_world_box({x + 4, 9, z - 1.8}, {x + 4.3, 11, z + 1.8}, 1, HILITE)
+		for i in 1 ..< 4 {draw_world_line({x + 3.99, 9, z - 1.8 + 0.9 * f32(i)}, {x + 3.99, 11, z - 1.8 + 0.9 * f32(i)}, HILITE)}
+		draw_world_line({x + 3.99, 10, z - 1.8}, {x + 3.99, 10, z + 1.8}, HILITE)
+	}
+	draw_world_box({x, 0, -8}, {x + 3, 5, 20}, 1, WALL_LINE)
+	for z: f32 = -8; z < 20; z += 2 {draw_world_line({x - 0.01, 0, z}, {x - 0.01, 5, z}, WALL_DIM)}
+	draw_world_line({x - 0.01, 3.6, -8}, {x - 0.01, 3.6, 20}, WALL_LINE)
+}
+
+draw_station :: proc() {
+	if state.level[.Place] < 2 || cam.pos.z > game.FAR_WALL {return}
+	z := f32(game.FAR_WALL) - 0.02
+	q := [4]V3{{4.4, 2.45, z}, {8.6, 2.45, z}, {8.6, 4.5, z}, {4.4, 4.5, z}}
+	draw_world_poly(q[:], 1, TEXT)
+	c := V3{6.5, 3.45, z - 0.02}
+	face: [8]V3
+	for &v, i in face {
+		a := (f32(i) + 0.5) * math.PI / 4
+		v = c + {0.85 * math.cos(a), 0.85 * math.sin(a), 0}
+	}
+	draw_world_poly(face[:], 1, HILITE)
+	m := state.time / 60 * math.TAU / 60 // the minute hand keeps the run's own time
+	draw_world_line(c, c + {-0.7 * math.sin(m), 0.7 * math.cos(m), 0}, HILITE)
+	draw_world_line(c, c + {-0.45 * math.sin(m / 12), 0.45 * math.cos(m / 12), 0}, HILITE)
+}
+
+BUS_STOP :: V3{9.6, 0, 3.92}
+draw_bus_stop :: proc() {
+	b := BUS_STOP
+	draw_world_box({b.x - 0.03, 0, b.z - 0.03}, {b.x + 0.03, 2.2, b.z + 0.03}, 1, TEXT)
+	draw_world_box({b.x - 0.25, 2.2, b.z - 0.03}, {b.x + 0.25, 2.65, b.z + 0.03}, 1, TEXT)
+}
+
+draw_phone :: proc() {
+	g := &state
+	faced := g.phase == .Play && game.facing_phone(g)
+	blink := g.ringing && math.mod(anim, 1.6) < 0.8
+	rgb: u32 = HILITE if faced || blink else PHONE
+	x0 := f32(game.PHONE_X) + 0.1
+	if blink {x0 += 0.015 * math.sin(anim * 60)}
+	x1, z1: f32 = x0 + 0.8, 0.85
+	draw_world_box({x0, 0, 0.05}, {x1, 2.25, z1}, 1, rgb)
+	draw_world_box({x0 - 0.04, 2.25, 0.02}, {x1 + 0.04, 2.42, z1 + 0.04}, 1, rgb)
+	if cam.pos.z > z1 {
+		// The door's panes, with the phone behind them.
+		for r in 0 ..< 3 {
+			y := 0.55 + f32(r) * 0.55
+			q := [4]V3{{x0 + 0.1, y, z1 + 0.005}, {x1 - 0.1, y, z1 + 0.005}, {x1 - 0.1, y + 0.48, z1 + 0.005}, {x0 + 0.1, y + 0.48, z1 + 0.005}}
+			draw_world_poly(q[:], 1, PHONE_DIM)
+		}
+		h := [4]V3{{x0 + 0.3, 1.2, z1 + 0.01}, {x0 + 0.5, 1.2, z1 + 0.01}, {x0 + 0.5, 1.5, z1 + 0.01}, {x0 + 0.3, 1.5, z1 + 0.01}}
+		draw_world_poly(h[:], 1, rgb)
+	}
+}
+
+// What the plane drops: flyers turning over as they come down, over the whole street.
+draw_falling :: proc() {
+	if state.level[.Plane] == 0 || game.stock(&state) <= 0 {return}
+	for i in 0 ..< 70 {
+		k := f32(i)
+		fall := math.mod(k * 0.618 + anim * (0.10 + 0.04 * math.mod(k * 0.37, 1)), 1)
+		x := f32(game.STREET_LO) + math.mod(k * 7.31, f32(game.STREET_HI - game.STREET_LO)) + 0.5 * math.sin(anim * 1.3 + k)
+		z := 0.5 + math.mod(k * 3.77, 11)
+		y := 8 * (1 - fall)
+		c, s := math.cos(anim * 1.7 + k), math.sin(anim * 1.7 + k)
+		q := [4]V3{{x - 0.1, y - 0.14 * s, z - 0.14 * c}, {x + 0.1, y - 0.14 * s, z - 0.14 * c}, {x + 0.1, y + 0.14 * s, z + 0.14 * c}, {x - 0.1, y + 0.14 * s, z + 0.14 * c}}
+		if to_cam({x, y, z}).z > 0.8 {draw_world_poly(q[:], 1, PAPER)}
 	}
 }
 
@@ -464,7 +556,7 @@ draw_helper :: proc(h: ^game.Helper) {
 
 // Everything that stands up, drawn far to near by its distance on the ground.
 Thing :: struct {
-	kind: enum {Cartons, Person, Helper},
+	kind: enum {Cartons, Phone, Bus_Stop, Person, Helper},
 	i:    int,
 	dist: f32,
 }
@@ -474,8 +566,10 @@ draw_scene :: proc() {
 	cam = make_cam(g)
 	draw_ground()
 	draw_shops(0, 1)
+	draw_stadium()
 	draw_shops(game.FAR_WALL, -1)
-	things: [game.MAX_PEOPLE + game.MAX_HELPERS + 1]Thing
+	draw_station()
+	things: [game.MAX_PEOPLE + game.MAX_HELPERS + 3]Thing
 	n := 0
 	add :: proc(things: []Thing, n: ^int, t: Thing, x, z: f32) {
 		dx, dz := x - cam.pos.x, z - cam.pos.z
@@ -486,6 +580,8 @@ draw_scene :: proc() {
 	}
 	// The cartons' nearest point: they are wide, and nothing gets behind them.
 	add(things[:], &n, {kind = .Cartons}, clamp(cam.pos.x, game.CARTON_X, game.CARTON_X + 2), 0.4)
+	add(things[:], &n, {kind = .Phone}, game.PHONE_X + 0.5, 0.6)
+	if g.level[.Place] > 0 {add(things[:], &n, {kind = .Bus_Stop}, BUS_STOP.x, BUS_STOP.z)}
 	for &p, i in g.people {if p.alive {add(things[:], &n, {kind = .Person, i = i}, p.x, p.z)}}
 	for &h, i in g.helpers {if h.alive {add(things[:], &n, {kind = .Helper, i = i}, h.x, h.z)}}
 	for i in 1 ..< n {
@@ -497,21 +593,34 @@ draw_scene :: proc() {
 		}
 		things[j + 1] = k
 	}
-	target := game.target(g) if g.phase == .Play && g.held > 0 else -1
+	lit: [4]int
+	lit_n := game.targets(g, &lit) if g.phase == .Play && !g.on_phone else 0
 	for t in things[:n] {
 		switch t.kind {
 		case .Cartons:
 			draw_cartons()
+		case .Phone:
+			draw_phone()
+		case .Bus_Stop:
+			draw_bus_stop()
 		case .Person:
-			draw_person(&g.people[t.i], t.i == target)
+			on := false
+			for i in lit[:lit_n] {if i == t.i {on = true}}
+			draw_person(&g.people[t.i], on)
 		case .Helper:
 			draw_helper(&g.helpers[t.i])
 		}
 	}
-	if g.phase == .Play {
-		for t in things[:n] {if t.kind == .Person {draw_speech(&g.people[t.i])}}
+	draw_falling()
+	if g.phase == .Play && !g.on_phone {
+		// Nearest first; a line that would land on another goes under it, and past four it is not drawn.
+		said_n = 0
+		#reverse for t in things[:n] {if t.kind == .Person {draw_speech(&g.people[t.i])}}
 	}
 }
+
+said: [12][3]f32 // left, right and baseline of what has been said this frame
+said_n: int
 
 draw_speech :: proc(p: ^game.Person) {
 	if p.say_t <= 0 {return}
@@ -519,14 +628,31 @@ draw_speech :: proc(p: ^game.Person) {
 	if c.z < 0.7 || c.z > 13 {return}
 	x, y := project(c)
 	if x < 12 || x > W - 12 {return}
-	draw_text(x, max(y, 34), p.say, DIM if p.far else HILITE, 1, true)
+	half := f32(len(p.say)) * 2.5 + 3
+	mid := clamp(x, half, W - half)
+	at := max(y, 38)
+	again := true
+	for tries := 0; again; tries += 1 {
+		if tries > 3 || said_n >= len(said) {return}
+		again = false
+		for o in said[:said_n] {
+			if mid + half > o[0] && mid - half < o[1] && abs(at - o[2]) < 9 {
+				at = o[2] + 9
+				again = true
+				break
+			}
+		}
+	}
+	said[said_n] = {mid - half, mid + half, at}
+	said_n += 1
+	draw_text(mid, at, p.say, DIM if p.far else HILITE, 1, true)
 }
 
 // The player's stack, low in the view, and the flyer going out on a held-out arm.
 draw_held :: proc() {
 	g := &state
 	if g.held > 0 {
-		thick := 0.012 + 0.09 * f32(g.held) / game.HAND_MAX
+		thick := 0.012 + 0.24 * math.sqrt(f32(g.held) / 500)
 		corners: [8]V3
 		for i in 0 ..< 8 {
 			corners[i] = {-0.5 if i & 1 == 0 else -0.24, -0.36 if i & 2 == 0 else -0.36 + thick, 0.9 if i & 4 == 0 else 1.2}
@@ -534,7 +660,7 @@ draw_held :: proc() {
 		draw_cam_box(corners, 1, PAPER, false)
 	}
 	if g.arm > 0 {
-		k := math.sin(g.arm / game.ARM_TIME * math.PI) // out and back
+		k := math.sin(g.arm / game.arm_time(g) * math.PI) // out and back
 		z, y := 0.75 + 0.5 * k, -0.42 + 0.2 * k
 		q := [4]V3{{0.02, y - 0.13, z}, {0.23, y - 0.13, z}, {0.23, y + 0.13, z + 0.05}, {0.02, y + 0.13, z + 0.05}}
 		draw_cam_poly(q[:], BG, 1, PAPER)
@@ -572,7 +698,7 @@ draw_hud :: proc() {
 	case .Title:
 		fill_band(40, 140)
 		text(W / 2, 60, "CANVASSER OF SPLORR!!", HILITE, 2, true)
-		text(W / 2, 78, "Hand out 100,000 flyers.", TEXT, 1, true)
+		text(W / 2, 78, "Hand out 100,000 flyers. Answer the phone.", TEXT, 1, true)
 		if g.handed > 0 {text(W / 2, 90, fmt.bprintf(buf[:], "So far: %s", game.commas(nbuf[:], g.handed)), TEXT, 1, true)}
 		if remote {
 			text(W / 2, 106, "Up/Down: walk   Left/Right: turn", DIM, 1, true)
@@ -602,10 +728,53 @@ draw_hud :: proc() {
 	text(W - 4 - 5 * f32(len(held)), 10, held, TEXT if g.held > 0 else CARD)
 	line(0, 15.5, W, 15.5, GROUND)
 	line(0, 15.5, W * f32(g.handed) / game.TOTAL, 15.5, HILITE)
+	mbuf, cbuf2: [16]u8
+	text(4, 26, fmt.bprintf(mbuf[:], "$%s", game.commas(cbuf2[:], game.cash(g))), CARD)
+	if g.ringing {text(W - 4 - 5 * 18, 26, "The phone is ringing", PHONE)}
+	if g.on_phone {
+		draw_catalogue()
+		return
+	}
 	if g.message != "" {
 		backed_line(H - 6, g.message, HILITE)
 	} else if d := game.describe(g); d != "" {
 		backed_line(H - 6, d, DIM)
+	}
+}
+
+// What the phone offers: one line each, the chosen one's blurb under the list.
+draw_catalogue :: proc() {
+	g := &state
+	fill_band(32, 162)
+	text(W / 2, 44, "\"What do you need?\"", PHONE, 1, true)
+	list: [len(game.Upgrade)]game.Upgrade
+	n := game.offers(g, &list)
+	y: f32 = 58
+	for i in 0 ..= n {
+		sel := i == g.pick
+		col: u32 = HILITE if sel else TEXT
+		if i == n {
+			text(40, y, "Hang up", HILITE if sel else DIM)
+		} else {
+			u := list[i]
+			p := game.price(g, u)
+			if game.cash(g) < p {col = DIM}
+			text(40, y, game.CATALOGUE[u].name[g.level[u]], col)
+			nbuf, pbuf: [16]u8
+			t := fmt.bprintf(pbuf[:], "$%s", game.commas(nbuf[:], p))
+			text(W - 40 - 5 * f32(len(t)), y, t, col)
+		}
+		if sel {text(30, y, ">", HILITE)}
+		y += 9.5
+	}
+	if g.pick < n {
+		u := list[g.pick]
+		text(W / 2, 176, game.CATALOGUE[u].blurb[g.level[u]], TEXT, 1, true)
+	}
+	if g.message != "" {
+		text(W / 2, 188, g.message, HILITE, 1, true)
+	} else {
+		text(W / 2, 188, "Up/Down: choose   Space: buy   Turn: hang up", DIM, 1, true)
 	}
 }
 

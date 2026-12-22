@@ -20,15 +20,28 @@ The ending is not in this file, because this repo is public: it is in the vault'
 - Takers walk on, stop, read it, then react: laugh, cry, run, "Finally.", "I knew it.", look back at you, or
   drop it. Dropped flyers still count and stay on the ground (the newest 160).
 - 50 in hand; 20 cartons of 5,000 against the wall, which empty from the top.
-- The 25th flyer onward, the first reader joins for certain; after that 1.5% of those who read one from the
-  player's own hand. Helpers' flyers do not recruit yet.
+- The 25th flyer onward, the first reader joins for certain; after that a few of those who read one from the
+  player's own hand.
 - Helpers fetch 40 at a time from the cartons and work five places across the road, so they never ask the
   player's passers-by first. Everyone after the fifth takes a stack, walks off the street, and hands out
-  0.35 a second from then on, straight from the cartons.
-- A scripted player pressing at a person's pace finishes in about 2 hours 15 minutes with no upgrades.
+  flyers at a steady rate from then on, straight from the cartons.
 - Saved in `localStorage` every second: the counts, not the positions of people.
+
+## Upgrades (December 22, 2026; the user said "Upgrades", the rest is Claude's and provisional)
+
+- Every flyer anyone hands out pays $1. Cash is flyers handed out less what has been spent.
+- Upgrades are bought from a phone box by the cartons. It rings when there is something new. Nobody says who is
+  on the other end.
+- Eleven upgrades, in `game/upgrades.odin`: a bigger stack (to 500), a better opening line, a quicker arm, more
+  readers joining in, busier places (bus stop, station, stadium, each drawn on the street), handing to up to four
+  people at once, faster helpers, helpers' own flyers recruiting, windscreen wipers, letterboxes, and a plane.
+- Slower growth than the first playable to make room for them: 0.6% of the player's readers join at first (up to
+  2.5%), and helpers elsewhere hand out 0.10 a second (up to 0.23).
+- The `pacing` test's scripted player, which never pauses and buys the cheapest thing at once, buys something
+  every three to five minutes and finishes in about 1 hour 36 minutes. A person will take longer.
+- Saves from before the phone still load; everything handed out so far counts as money.
 
 ## Not built yet
 
-Money and upgrades, other places, the last flyer (today the game just says "That was the last one."), picking
-litter up, music, the "Send feedback" link, a cover and screenshots.
+The last flyer (today the game just says "That was the last one."), starting over, picking litter up, music, the
+"Send feedback" link, a cover and screenshots.

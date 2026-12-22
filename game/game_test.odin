@@ -15,13 +15,21 @@ started :: proc(seed: u64) -> ^Game {
 
 // Plays like a person: offers to whoever is in reach, a press at most every gap seconds, and turns to the
 // cartons when out. Ends facing the street.
-play :: proc(g: ^Game, secs, gap: f32) {
+play :: proc(g: ^Game, secs, gap: f32, buying := false) {
 	wait: f32
 	for t: f32 = 0; t < secs; t += DT {
 		update(g, DT)
 		take_sounds(g)
 		wait -= DT
 		if wait > 0 {continue}
+		if buying { 	// the cheapest thing on offer, as soon as there is money for it; a trip to the phone costs time
+			best := -1
+			for u in Upgrade {if for_sale(g, u) && (best < 0 || price(g, u) < price(g, Upgrade(best))) {best = int(u)}}
+			if best >= 0 && buy(g, Upgrade(best)) {
+				wait = 6
+				continue
+			}
+		}
 		switch {
 		case g.held == 0 && stock(g) > 0 && g.facing != .North:
 			press(g, .Turn_Left)
@@ -83,10 +91,10 @@ refill_and_limits :: proc(t: ^testing.T) {
 	g.facing = .North
 	testing.expect(t, facing_cartons(g))
 	press(g, .Action)
-	testing.expect_value(t, g.held, HAND_MAX)
+	testing.expect_value(t, g.held, STACKS[0])
 	g.held = 0
 	press(g, .Action)
-	testing.expect_value(t, g.held, HAND_MAX)
+	testing.expect_value(t, g.held, STACKS[0])
 	press(g, .Forward) // into the cartons
 	testing.expect_value(t, g.pz, 1)
 }
@@ -108,6 +116,7 @@ nobody_asked_twice :: proc(t: ^testing.T) {
 runs_out_exactly :: proc(t: ^testing.T) {
 	g := started(9)
 	g.handed, g.by_you, g.joined, g.away = TOTAL - 400, 500, 8, 3
+	for u in Upgrade {g.level[u] = CATALOGUE[u].levels}
 	for _ in 0 ..< 1200 {
 		play(g, 1, 0.5)
 		testing.expect(t, g.handed <= TOTAL && stock(g) >= 0)
@@ -157,6 +166,12 @@ saves :: proc(t: ^testing.T) {
 	bad.handed = TOTAL + 1
 	testing.expect(t, !from_save(&h, bad, 1))
 	bad = s
+	bad.spent = bad.handed + 1
+	testing.expect(t, !from_save(&h, bad, 1))
+	bad = s
+	bad.level[.Arm] = 4
+	testing.expect(t, !from_save(&h, bad, 1))
+	bad = s
 	bad.version = 9
 	testing.expect(t, !from_save(&h, bad, 1))
 	bad = s
@@ -164,16 +179,76 @@ saves :: proc(t: ^testing.T) {
 	testing.expect(t, !from_save(&h, bad, 1))
 }
 
-// How long a run takes at a person's pace. Prints; it only fails if a run never ends.
+@(test)
+old_saves :: proc(t: ^testing.T) {
+	testing.expect_value(t, offset_of(Save, spent), SAVE_1_SIZE)
+	h: Game
+	testing.expect(t, from_save(&h, {version = 1, handed = 300, by_you = 250, joined = 2, held = 20, time = 60}, 5, SAVE_1_SIZE))
+	testing.expect_value(t, cash(&h), 300)
+	testing.expect(t, !from_save(&h, {version = 1, handed = 300}, 5, size_of(Save)))
+}
+
+@(test)
+phone :: proc(t: ^testing.T) {
+	g := started(17)
+	g.handed, g.by_you = 45, 45
+	update(g, DT)
+	testing.expect(t, g.ringing)
+	for c in ([?]Command{.Strafe_Left, .Strafe_Left, .Turn_Left, .Turn_Left}) {press(g, c)}
+	testing.expect(t, facing_phone(g))
+	press(g, .Forward) // into the phone box
+	testing.expect_value(t, g.pz, 1)
+	press(g, .Action)
+	testing.expect(t, g.on_phone && !g.ringing)
+	press(g, .Action) // the bigger stack
+	testing.expect_value(t, g.level[.Stack], 1)
+	testing.expect_value(t, cash(g), 5)
+	press(g, .Action) // cannot afford the next
+	testing.expect_value(t, g.level[.Stack], 1)
+	testing.expect_value(t, cash(g), 5)
+	press(g, .Forward) // up from the top wraps to hanging up
+	press(g, .Action)
+	testing.expect(t, !g.on_phone)
+	press(g, .Action)
+	press(g, .Turn_Left)
+	testing.expect(t, !g.on_phone && g.facing == .North)
+}
+
+@(test)
+fan_of_flyers :: proc(t: ^testing.T) {
+	g := started(5)
+	for &p in g.people {p = {}}
+	for i in 0 ..< 5 {g.people[i] = {alive = true, x = 6.1 + 0.2 * f32(i), z = 2.5 + 0.1 * f32(i), lane = 2.5, dir = 1}}
+	out: [4]int
+	testing.expect_value(t, targets(g, &out), 1)
+	g.level[.Fan] = 3
+	testing.expect_value(t, targets(g, &out), 4)
+	last: f32 = 0
+	for i in out {
+		dx, dz := g.people[i].x - 6.5, g.people[i].z - 1.5
+		testing.expect(t, dx * dx + dz * dz >= last)
+		last = dx * dx + dz * dz
+	}
+	g.held = 2
+	testing.expect_value(t, targets(g, &out), 2)
+	press(g, .Action)
+	testing.expect(t, g.held >= 0)
+}
+
+// How long a run takes at a person's pace, buying as it goes. Prints when things were bought.
 @(test)
 pacing :: proc(t: ^testing.T) {
 	g := started(31)
+	was := g.level
 	next := 5
-	for m in 1 ..= 600 {
-		play(g, 60, 0.6)
-		if m == 1 || m == next || g.handed == TOTAL {
-			fmt.printfln("minute %d: %d handed, %d by you, %d joined", m, g.handed, g.by_you, g.joined)
-			if m == next {next *= 2}
+	for m in 1 ..= 400 {
+		play(g, 60, 0.6, true)
+		for u in Upgrade {
+			if g.level[u] != was[u] {fmt.printfln("  minute %d: %v %d", m, u, g.level[u])}
+		}
+		was = g.level
+		if m % 10 == 0 || m == next || g.handed == TOTAL {
+			fmt.printfln("minute %d: %d handed, %d by you, %d joined, $%d", m, g.handed, g.by_you, g.joined, cash(g))
 		}
 		if g.handed == TOTAL {break}
 	}

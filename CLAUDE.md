@@ -6,11 +6,13 @@
 
 - `game/`: all rules and state, no JS. The clock and the seed come in from outside. `game_test.odin` is
   `#+build !js`; its `pacing` test prints how long a run takes.
+- `game/upgrades.odin`: money, the phone and the catalogue; the numbers to tune are at the top.
 - `src/web/main.odin`: drawing, HUD, saving, input. `web/index.html`: the canvas shim, sounds (ordered like
   `game.Sound`) and input mapping.
 - `tools/test.sh`, `tools/build.sh` (`--size` for shipping), `tools/pages.sh` (builds `docs/`).
 - The browser pane throttles frames: `memory.exports.qa_advance(secs)` steps and draws, `press(cmd)` sends a
-  command (6 is the action), `qa_set(handed, by_you, joined, held)` jumps ahead, `qa_count(n)` reads counts.
+  command (6 is the action), `qa_set(handed, by_you, joined, held)` jumps ahead, `qa_level(upgrade, level)` sets an upgrade,
+  `qa_count(n)` reads counts.
 - **Do not give away what the flyers say** anywhere in this repo (it is public), commit messages included, or in
   page copy, devlogs or screenshots. It is in the vault's `Concepts/Hand Out the Flyers.md`.
 - Vault: `/home/yermom/git/bok-of-splorr/splorr` (read `Home.md` first). Note: `Games/Canvasser of

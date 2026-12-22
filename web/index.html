@@ -136,6 +136,9 @@
     { noise: 0.16, filter: 1400, gain: 0.12 },                                       // Litter
     { wave: "triangle", notes: [[330, 0.12], [392, 0.12], [494, 0.24]], gain: 0.12 }, // Join
     { wave: "square", notes: [[784, 0.06], [1047, 0.12]], gain: 0.04 },              // Round (a round number)
+    { wave: "square", notes: [[880, 0.05], [988, 0.05], [880, 0.05], [988, 0.05], [880, 0.05], [988, 0.05], [0, 0.18],
+                              [880, 0.05], [988, 0.05], [880, 0.05], [988, 0.05], [880, 0.05], [988, 0.05]], gain: 0.03 }, // Ring
+    { wave: "triangle", notes: [[440, 0.05], [660, 0.09]], gain: 0.12 },             // Buy
   ];
   let audio = null;
   const unlock = () => {

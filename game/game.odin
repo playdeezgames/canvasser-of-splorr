@@ -19,26 +19,21 @@ STREET_LO :: -14 // people come and go here, out past the grid's ends
 STREET_HI :: GRID_W + 14
 CARTON_X :: 5 // the cartons fill this cell and the next, in row 0
 
-HAND_MAX :: 50 // the player's stack
 HELPER_MAX :: 40 // a helper's stack
 REACH_AHEAD :: 2.2 // two cells: from row 1 this reaches the kerb
 REACH_SIDE :: 0.95
-ARM_TIME :: 0.4 // between flyers held out
 
-// Chances, out of 1. What is left over is people who pretend not to see you.
-TAKE :: 0.62
-REFUSE :: 0.20
+// Chances, out of 1; how many take one is in TAKES. Of the rest, some refuse and some pretend not to see you.
+REFUSE_SHARE :: 0.53
 LITTER_CHANCE :: 0.14 // of those who read one
-FIRST_JOIN :: 25 // the first reader after this many joins for certain
-JOIN_CHANCE :: 0.015 // after that; only flyers from the player's own hand recruit
+FIRST_JOIN :: 25 // the first reader after this many joins for certain; after that, by JOINS
 
-MAX_PEOPLE :: 64
+MAX_PEOPLE :: 128
 MAX_LITTER :: 160
 POSTS := [?][2]f32{{6.0, 9.6}, {1.5, 9.6}, {10.5, 9.6}, {-3, 9.6}, {15, 9.6}} // where helpers stand: across the road, so they never ask the player's passers-by first
 MAX_HELPERS :: 24 // on the street at once, those on their way included
 NEAR_GAP :: 0.7 // seconds between people, on average
 FAR_GAP :: 1.3
-AWAY_RATE :: 0.35 // flyers a second from each helper who has gone to another street
 
 Dir :: enum u8 {North, East, South, West}
 DIR_DX := [Dir]int{.North = 0, .East = 1, .South = 0, .West = -1}
@@ -46,7 +41,7 @@ DIR_DZ := [Dir]int{.North = -1, .East = 0, .South = 1, .West = 0}
 
 Command :: enum {Forward, Back, Turn_Left, Turn_Right, Strafe_Left, Strafe_Right, Action, About}
 Phase :: enum {Title, About, Play}
-Sound :: enum {Step, Bump, Take, Refuse, Refill, Litter, Join, Round}
+Sound :: enum {Step, Bump, Take, Refuse, Refill, Litter, Join, Round, Ring, Buy}
 
 // What someone is doing. A flyer goes Carrying (walking off with it), Reading (stopped), then a reaction.
 Mood :: enum u8 {Walking, Carrying, Reading, Reacting, Waiting}
@@ -98,8 +93,15 @@ Game :: struct {
 	joined:      int, // everyone who has ever joined
 	away:        int, // helpers on other streets
 	away_part:   f32,
+	away_new:    f32, // part of a person brought in on other streets
+	spent:       int,
+	level:       [Upgrade]int,
+	rung:        bit_set[Upgrade], // the phone has rung for these
+	ringing:     bool,
+	on_phone:    bool,
+	pick:        int, // the row chosen on the phone
 	time:        f32,
-	arm:         f32, // the player's cooldown, ARM_TIME down to 0
+	arm:         f32, // the player's cooldown, arm_time down to 0
 	people:      [MAX_PEOPLE]Person,
 	helpers:     [MAX_HELPERS]Helper,
 	litter:      [MAX_LITTER]Litter,
@@ -116,7 +118,7 @@ Game :: struct {
 new_game :: proc(seed: u64) -> (g: Game) {
 	g.rng = seed | 1
 	g.px, g.pz, g.facing = CARTON_X + 1, 1, .South
-	g.held = HAND_MAX
+	g.held = STACKS[0]
 	for _ in 0 ..< 60 * 25 {update_street(&g, 1.0 / 60)} // a street with people already on it
 	g.sound_count = 0
 	return
@@ -179,7 +181,7 @@ turn :: proc(d: Dir, by: int) -> Dir {return Dir((int(d) + by + 4) % 4)}
 is_carton_cell :: proc(x, z: int) -> bool {return z == 0 && (x == CARTON_X || x == CARTON_X + 1)}
 
 can_stand :: proc(x, z: int) -> bool {
-	return x >= 0 && x < GRID_W && z >= 0 && z < GRID_D && !is_carton_cell(x, z)
+	return x >= 0 && x < GRID_W && z >= 0 && z < GRID_D && !is_carton_cell(x, z) && !is_phone_cell(x, z)
 }
 
 facing_cartons :: proc(g: ^Game) -> bool {
@@ -200,6 +202,10 @@ press :: proc(g: ^Game, c: Command) {
 		if c == .Action || c == .About {g.phase = .Title}
 		return
 	case .Play:
+		if g.on_phone {
+			phone_press(g, c)
+			return
+		}
 	}
 	switch c {
 	case .Forward:
@@ -232,35 +238,55 @@ walk :: proc(g: ^Game, d: Dir) {
 
 player_pos :: proc(g: ^Game) -> (f32, f32) {return f32(g.px) + 0.5, f32(g.pz) + 0.5}
 
-// Who a held-out flyer would go to: the nearest person in reach who has not been asked. -1 for nobody.
-target :: proc(g: ^Game) -> int {
+// Who the next press would hold flyers out to: those in reach who have not been asked, nearest first, no more
+// than the player can manage at once or has flyers for.
+targets :: proc(g: ^Game, out: ^[4]int) -> int {
 	x, z := player_pos(g)
 	fx, fz := f32(DIR_DX[g.facing]), f32(DIR_DZ[g.facing])
-	best, best_d := -1, f32(1e9)
+	dist: [4]f32
+	n := 0
+	most := min(FANS[g.level[.Fan]], g.held)
 	for &p, i in g.people {
 		if !p.alive || (p.asked && p.mood != .Waiting) {continue}
 		dx, dz := p.x - x, p.z - z
 		ahead, side := dx * fx + dz * fz, dx * fz - dz * fx
 		if ahead < 0.2 || ahead > REACH_AHEAD || abs(side) > REACH_SIDE {continue}
-		if d := dx * dx + dz * dz; d < best_d {best, best_d = i, d}
+		d := dx * dx + dz * dz
+		at := n
+		for at > 0 && dist[at - 1] > d {at -= 1}
+		if at >= most {continue}
+		n = min(n + 1, most)
+		for k := n - 1; k > at; k -= 1 {out[k], dist[k] = out[k - 1], dist[k - 1]}
+		out[at], dist[at] = i, d
 	}
-	return best
+	return n
+}
+
+// The nearest of them, or -1.
+target :: proc(g: ^Game) -> int {
+	t: [4]int
+	return t[0] if targets(g, &t) > 0 else -1
 }
 
 act :: proc(g: ^Game) {
-	if i := target(g); i >= 0 && g.held > 0 {
+	t: [4]int
+	if n := targets(g, &t); n > 0 {
 		if g.arm > 0 {return}
-		g.arm = ARM_TIME
-		if offer(g, &g.people[i], true) {
-			g.held -= 1
-			g.by_you += 1
-			count_one(g)
+		g.arm = arm_time(g)
+		for i in t[:n] {
+			if offer(g, &g.people[i], true) {
+				g.held -= 1
+				g.by_you += 1
+				count_one(g)
+			}
 		}
 		return
 	}
 	switch {
+	case facing_phone(g):
+		g.on_phone, g.ringing, g.pick, g.message = true, false, 0, ""
 	case facing_cartons(g):
-		n := min(HAND_MAX - g.held, stock(g))
+		n := min(hand_max(g) - g.held, stock(g))
 		if n > 0 {
 			g.held += n
 			sound(g, .Refill)
@@ -279,8 +305,9 @@ offer :: proc(g: ^Game, p: ^Person, mine: bool) -> bool {
 	again := p.mood == .Waiting // they asked for another
 	p.asked = true
 	r := roll(g)
+	take := TAKES[g.level[.Line]] if mine else TAKES[0]
 	switch {
-	case again || r < TAKE:
+	case again || r < take:
 		p.flyer, p.mine = true, mine
 		if again {
 			speak(p, "Bless you.", 2)
@@ -291,7 +318,7 @@ offer :: proc(g: ^Game, p: ^Person, mine: bool) -> bool {
 		}
 		if mine {sound(g, .Take)}
 		return true
-	case r < TAKE + REFUSE:
+	case r < take + (1 - take) * REFUSE_SHARE:
 		lines := [?]string{"No thanks.", "Not today.", "I'm late.", "I had one yesterday.", "Is it free?", "No."}
 		speak(p, lines[pick(g, len(lines))], 1.8)
 		if mine {sound(g, .Refuse)}
@@ -307,11 +334,13 @@ speak :: proc(p: ^Person, s: string, secs: f32) {p.say, p.say_t = s, secs}
 describe :: proc(g: ^Game) -> string {
 	i := target(g)
 	switch {
-	case i >= 0 && g.held > 0:
+	case i >= 0:
 		return "They want another. Hold one out." if g.people[i].mood == .Waiting else "Hold out a flyer."
+	case facing_phone(g):
+		return "The phone is ringing. Answer it." if g.ringing else "A phone box. Pick up the phone."
 	case facing_cartons(g):
 		if stock(g) == 0 {return "Empty cartons."}
-		if g.held == HAND_MAX {return "Cartons of flyers. Yer hands are full."}
+		if g.held >= hand_max(g) {return "Cartons of flyers. Yer hands are full."}
 		return "Take a stack of flyers."
 	case g.handed >= TOTAL:
 		return "That was the last one."
@@ -332,6 +361,7 @@ update :: proc(g: ^Game, dt: f32) {
 			if g.message_t <= 0 {g.message = ""}
 		}
 		update_helpers(g, dt)
+		update_phone(g)
 	}
 	update_street(g, dt)
 }
@@ -339,12 +369,12 @@ update :: proc(g: ^Game, dt: f32) {
 update_street :: proc(g: ^Game, dt: f32) {
 	g.near_t -= dt
 	if g.near_t <= 0 {
-		g.near_t = NEAR_GAP * (0.4 + 1.2 * roll(g))
+		g.near_t = NEAR_GAP * CROWDS[g.level[.Place]] * (0.4 + 1.2 * roll(g))
 		spawn(g, false)
 	}
 	g.far_t -= dt
 	if g.far_t <= 0 {
-		g.far_t = FAR_GAP * (0.4 + 1.2 * roll(g))
+		g.far_t = FAR_GAP * CROWDS[g.level[.Place]] * (0.4 + 1.2 * roll(g))
 		spawn(g, true)
 	}
 	for &p in g.people {if p.alive {update_person(g, &p, dt)}}
@@ -430,9 +460,13 @@ drop :: proc(g: ^Game, p: ^Person) {
 }
 
 finish_reading :: proc(g: ^Game, p: ^Person) {
-	if p.mine && (g.joined == 0 && g.by_you >= FIRST_JOIN || g.joined > 0 && roll(g) < JOIN_CHANCE) {
-		if join(g, p) {return}
+	chance: f32 = 0
+	if p.mine {
+		chance = JOINS[g.level[.Convincing]] if g.joined > 0 else 1 if g.by_you >= FIRST_JOIN else 0
+	} else if g.level[.Recruit] > 0 {
+		chance = JOINS[g.level[.Convincing]] * RECRUIT_SHARE
 	}
+	if chance > 0 && roll(g) < chance && join(g, p) {return}
 	p.mood, p.react, p.t = .Reacting, .None, 0
 	r := roll(g)
 	switch {
@@ -545,7 +579,7 @@ update_helpers :: proc(g: ^Game, dt: f32) {
 			for &p in g.people {
 				if !p.alive || p.asked {continue}
 				if abs(p.x - h.x) > 0.8 || abs(p.z - h.z) > 1.9 {continue}
-				h.arm = 1.2
+				h.arm = POST_ARMS[g.level[.Shoes]]
 				if offer(g, &p, false) {
 					h.stack -= 1
 					count_one(g)
@@ -561,13 +595,19 @@ update_helpers :: proc(g: ^Game, dt: f32) {
 			}
 		}
 	}
-	g.away_part += f32(g.away) * AWAY_RATE * dt
-	for g.away_part >= 1 {
-		g.away_part -= 1
-		if stock(g) <= 0 {
-			g.away_part = 0
-			break
+	if stock(g) <= 0 {return}
+	away := f32(g.away) * AWAY_RATES[g.level[.Shoes]]
+	if g.level[.Recruit] > 0 {
+		g.away_new += away * dt / RECRUIT_PER
+		if g.away_new >= 1 {
+			g.away_new -= 1
+			g.away += 1
+			g.joined += 1
 		}
+	}
+	g.away_part += (away + bulk_rate(g)) * dt
+	for g.away_part >= 1 && stock(g) > 0 {
+		g.away_part -= 1
 		count_one(g)
 	}
 }
@@ -579,23 +619,37 @@ reached_cartons :: proc(h: ^Helper) -> bool {
 
 // --- Saving ----------------------------------------------------------------------------------
 
-SAVE_VERSION :: 1
+SAVE_VERSION :: 2
 Save :: struct {
 	version, handed, by_you, joined, held, litter: i32,
 	time:                                         f32,
+	// Version 1, before the phone, ends here.
+	spent:                                        i32,
+	level:                                        [Upgrade]u8,
+}
+SAVE_1_SIZE :: 28
+
+to_save :: proc(g: ^Game) -> (s: Save) {
+	s = {version = SAVE_VERSION, handed = i32(g.handed), by_you = i32(g.by_you), joined = i32(g.joined), held = i32(g.held), litter = i32(min(g.litter_n, 1 << 30)), time = g.time, spent = i32(g.spent)}
+	for u in Upgrade {s.level[u] = u8(g.level[u])}
+	return
 }
 
-to_save :: proc(g: ^Game) -> Save {
-	return {SAVE_VERSION, i32(g.handed), i32(g.by_you), i32(g.joined), i32(g.held), i32(min(g.litter_n, 1 << 30)), g.time}
-}
-
-// A new game carrying a save's counts; helpers come back to the street and to the others. False leaves g alone.
-from_save :: proc(g: ^Game, s: Save, seed: u64) -> bool {
-	if s.version != SAVE_VERSION || s.handed < 0 || s.handed > TOTAL || s.by_you < 0 || s.by_you > s.handed {return false}
-	if s.joined < 0 || s.joined > s.by_you || s.held < 0 || s.held > HAND_MAX || s.handed + s.held > TOTAL {return false}
+// A new game carrying a save's counts, from the size bytes read back over an empty Save. Helpers come back to
+// the street and to the others. False leaves g alone.
+from_save :: proc(g: ^Game, s: Save, seed: u64, size := size_of(Save)) -> bool {
+	if !(s.version == 1 && size == SAVE_1_SIZE || s.version == SAVE_VERSION && size == size_of(Save)) {return false}
+	for u in Upgrade {if int(s.level[u]) > CATALOGUE[u].levels {return false}}
+	if s.handed < 0 || s.handed > TOTAL || s.by_you < 0 || s.by_you > s.handed || s.spent < 0 || s.spent > s.handed {return false}
+	if s.joined < 0 || s.joined > s.handed || s.held < 0 || int(s.held) > STACKS[s.level[.Stack]] || s.handed + s.held > TOTAL {return false}
 	if s.litter < 0 || !(s.time >= 0 && s.time < 1e9) {return false}
 	g^ = new_game(seed)
 	g.handed, g.by_you, g.joined, g.held, g.time = int(s.handed), int(s.by_you), int(s.joined), int(s.held), s.time
+	g.spent = int(s.spent)
+	for u in Upgrade {
+		g.level[u] = int(s.level[u])
+		if unlocked(g, u) && s.version == SAVE_VERSION {g.rung += {u}} // heard already
+	}
 	here := min(g.joined, len(POSTS))
 	for i in 0 ..< here {
 		q := POSTS[i]
