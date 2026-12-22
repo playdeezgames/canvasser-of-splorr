@@ -1,0 +1,632 @@
+// Browser layer: wireframe 3D drawing (Load the Truck's renderer, by way of VHS Bootlegger), the HUD, sounds,
+// saving and input routing. Rules and state live in package game.
+#+build js
+package main
+
+import "base:runtime"
+import "core:fmt"
+import "core:math"
+import "core:time"
+import "fly:game"
+
+foreign import canvas "canvas"
+@(default_calling_convention = "contextless")
+foreign canvas {
+	// rgb is 0xRRGGBB; coordinates are logical pixels, y down.
+	clear_screen :: proc(rgb: u32) ---
+	// A filled polygon of n points (x, y pairs), outlined. fill_alpha 0 leaves it hollow.
+	poly :: proc(pts: [^]f32, n: i32, fill: u32, fill_alpha: f32, line: u32, dashed: bool) ---
+	line :: proc(x1, y1, x2, y2: f32, rgb: u32) ---
+	play_sound :: proc(sound: i32) ---
+	// Bitmap text (m5x7). y is the baseline; x is the centre when centered.
+	draw_text :: proc(x, y: f32, text: string, rgb: u32, scale: i32, centered: bool) ---
+	// True when the page runs on a TV with only a remote (index.html?remote).
+	remote_mode :: proc() -> b32 ---
+	// The run, kept between visits. load_state returns how many bytes it wrote into buf, 0 for no save.
+	save_state :: proc(buf: rawptr, n: i32) ---
+	load_state :: proc(buf: rawptr, n: i32) -> i32 ---
+}
+
+W :: 320
+H :: 200
+HORIZON :: 100
+FOV_DEG :: 70
+PITCH_DEG :: 9
+NEAR :: 0.05
+EYE :: 1.6
+BACK :: 0.45 // the camera stands this far behind the centre of the player's cell
+WALL_H :: 4.6
+
+BG :: 0x050a07
+GROUND :: 0x1c4a2e
+KERB :: 0x2f7d4c
+WALL_LINE :: 0x3fa866
+WALL_DIM :: 0x256b40
+PERSON :: 0x8fd6a4
+FAR_PERSON :: 0x5c9c70
+HELPER :: 0xc8a2ff
+CARD :: 0xf2c14e
+PAPER :: 0xffffff
+LITTER :: 0x9fb5a6
+HILITE :: 0xffffff
+TEXT :: 0xd8f5dc
+DIM :: 0x6f9a7a
+
+V3 :: [3]f32
+
+Cam :: struct {
+	pos:  V3,
+	f, r: V3,
+}
+
+ctx: runtime.Context
+state: game.Game
+cam: Cam
+focal: f32
+pitch_cos, pitch_sin: f32
+remote: bool
+save_t: f32
+
+seed :: proc() -> u64 {return u64(time.now()._nsec)}
+
+main :: proc() {
+	ctx = context
+	remote = bool(remote_mode())
+	s: game.Save
+	if load_state(&s, size_of(s)) != size_of(s) || !game.from_save(&state, s, seed()) {
+		state = game.new_game(seed())
+	}
+	focal = (W / 2) / math.tan(f32(FOV_DEG) * math.PI / 360)
+	pitch_cos, pitch_sin = math.cos(f32(PITCH_DEG) * math.PI / 180), math.sin(f32(PITCH_DEG) * math.PI / 180)
+}
+
+save :: proc() {
+	save_t = 0
+	s := game.to_save(&state)
+	save_state(&s, size_of(s))
+}
+
+@(export)
+press :: proc "c" (cmd: i32) {
+	context = ctx
+	if cmd < 0 || cmd > i32(max(game.Command)) {return}
+	game.press(&state, game.Command(cmd))
+}
+
+// Back on a TV remote: from play back to the title (true); on the title, false so the host app exits.
+@(export)
+back :: proc "c" () -> b32 {
+	context = ctx
+	if state.phase == .Title {return false}
+	state.phase = .Title
+	save()
+	return true
+}
+
+// The page asks this so a click on the title's bottom strip opens About instead of starting.
+@(export)
+on_title :: proc "c" () -> b32 {
+	context = ctx
+	return state.phase == .Title && !remote
+}
+
+// QA: advance the game by secs in 60 Hz frames and draw, for a browser that is not running frames.
+@(export)
+qa_advance :: proc "c" (secs: f32) {
+	context = ctx
+	for t: f32 = 0; t < secs; t += 1.0 / 60 {tick(1.0 / 60)}
+	draw()
+}
+
+// QA: 1 when someone is in reach; and the counts: 0 handed, 1 by the player, 2 joined, 3 held, 4 away.
+@(export)
+qa_target :: proc "c" () -> i32 {
+	context = ctx
+	return i32(game.target(&state) >= 0)
+}
+@(export)
+qa_count :: proc "c" (which: i32) -> i32 {
+	context = ctx
+	switch which {
+	case 0:
+		return i32(state.handed)
+	case 1:
+		return i32(state.by_you)
+	case 2:
+		return i32(state.joined)
+	case 3:
+		return i32(state.held)
+	case 4:
+		return i32(state.away)
+	}
+	return -1
+}
+
+// QA: puts the run at these counts, the way a save would.
+@(export)
+qa_set :: proc "c" (handed, by_you, joined, held: i32) -> b32 {
+	context = ctx
+	ok := game.from_save(&state, {version = game.SAVE_VERSION, handed = handed, by_you = by_you, joined = joined, held = held, litter = by_you / 8}, seed())
+	state.phase = .Play
+	draw()
+	return b32(ok)
+}
+
+tick :: proc(dt: f32) {
+	game.update(&state, dt)
+	for s in game.take_sounds(&state) {play_sound(i32(s))}
+	save_t += dt
+	if save_t >= 1 && state.phase == .Play {save()}
+}
+
+@(export)
+step :: proc(dt: f64, c: runtime.Context) -> bool {
+	context = ctx
+	tick(f32(min(dt, 0.1)))
+	draw()
+	free_all(context.temp_allocator)
+	return true
+}
+
+// --- Camera and projection -------------------------------------------------------------------
+
+dir_v :: proc(d: game.Dir) -> V3 {return {f32(game.DIR_DX[d]), 0, f32(game.DIR_DZ[d])}}
+
+make_cam :: proc(g: ^game.Game) -> Cam {
+	f := dir_v(g.facing)
+	return {V3{f32(g.px) + 0.5, EYE, f32(g.pz) + 0.5} - f * BACK, f, dir_v(game.turn(g.facing, 1))}
+}
+
+to_cam :: proc(p: V3) -> V3 {
+	d := p - cam.pos
+	y, z := d.y, d.x * cam.f.x + d.z * cam.f.z
+	return {d.x * cam.r.x + d.z * cam.r.z, y * pitch_cos + z * pitch_sin, z * pitch_cos - y * pitch_sin}
+}
+
+project :: proc(c: V3) -> (x, y: f32) {
+	return W / 2 + c.x / c.z * focal, HORIZON - c.y / c.z * focal
+}
+
+// Clips a camera-space polygon to the near plane and draws it.
+draw_cam_poly :: proc(pts: []V3, fill: u32, fill_alpha: f32, line_rgb: u32, dashed := false) {
+	clipped: [12]V3
+	n := 0
+	for i in 0 ..< len(pts) {
+		a := pts[i]
+		b := pts[(i + 1) % len(pts)]
+		a_in, b_in := a.z >= NEAR, b.z >= NEAR
+		if a_in {
+			clipped[n] = a
+			n += 1
+		}
+		if a_in != b_in {
+			t := (NEAR - a.z) / (b.z - a.z)
+			clipped[n] = a + (b - a) * t
+			n += 1
+		}
+	}
+	if n < 3 {return}
+	flat: [24]f32
+	for i in 0 ..< n {
+		flat[i * 2], flat[i * 2 + 1] = project(clipped[i])
+	}
+	poly(&flat[0], i32(n), fill, fill_alpha, line_rgb, dashed)
+}
+
+// A world polygon filled with the background (hiding what is behind it) or hollow (fill_alpha 0).
+draw_world_poly :: proc(pts: []V3, fill_alpha: f32, line_rgb: u32, dashed := false) {
+	fill_world_poly(pts, BG, fill_alpha, line_rgb, dashed)
+}
+
+fill_world_poly :: proc(pts: []V3, fill: u32, fill_alpha: f32, line_rgb: u32, dashed := false) {
+	c: [8]V3
+	for p, i in pts {c[i] = to_cam(p)}
+	draw_cam_poly(c[:len(pts)], fill, fill_alpha, line_rgb, dashed)
+}
+
+draw_world_line :: proc(a, b: V3, rgb: u32) {
+	ca, cb := to_cam(a), to_cam(b)
+	if ca.z < NEAR && cb.z < NEAR {return}
+	if ca.z < NEAR {ca = ca + (cb - ca) * ((NEAR - ca.z) / (cb.z - ca.z))}
+	if cb.z < NEAR {cb = cb + (ca - cb) * ((NEAR - cb.z) / (ca.z - cb.z))}
+	x1, y1 := project(ca)
+	x2, y2 := project(cb)
+	line(x1, y1, x2, y2, rgb)
+}
+
+BOX_FACES := [6][4]int{{0, 2, 6, 4}, {1, 3, 7, 5}, {0, 1, 5, 4}, {2, 3, 7, 6}, {0, 1, 3, 2}, {4, 5, 7, 6}}
+
+// Draws the faces of a box that face the camera. corners are in camera space; bit 0 of the index is
+// the high x, bit 1 the high y, bit 2 the high z.
+draw_cam_box :: proc(corners: [8]V3, fill_alpha: f32, line_rgb: u32, dashed: bool) {
+	centre: V3
+	for c in corners {centre += c}
+	centre /= 8
+	for face in BOX_FACES {
+		q := [4]V3{corners[face[0]], corners[face[1]], corners[face[2]], corners[face[3]]}
+		fc := (q[0] + q[1] + q[2] + q[3]) / 4
+		n := fc - centre
+		if n.x * fc.x + n.y * fc.y + n.z * fc.z >= 0 {continue} // facing away
+		draw_cam_poly(q[:], BG, fill_alpha, line_rgb, dashed)
+	}
+}
+
+draw_world_box :: proc(lo, hi: V3, fill_alpha: f32, line_rgb: u32, dashed := false) {
+	corners: [8]V3
+	for i in 0 ..< 8 {
+		corners[i] = to_cam({lo.x if i & 1 == 0 else hi.x, lo.y if i & 2 == 0 else hi.y, lo.z if i & 4 == 0 else hi.z})
+	}
+	draw_cam_box(corners, fill_alpha, line_rgb, dashed)
+}
+
+// --- The street ------------------------------------------------------------------------------
+
+X0 :: f32(game.STREET_LO) - 6
+X1 :: f32(game.STREET_HI) + 6
+
+draw_ground :: proc() {
+	// Paving on both pavements, a kerb on each side of the road, and its broken centre line.
+	for z in 1 ..< game.GRID_D {draw_world_line({X0, 0, f32(z)}, {X1, 0, f32(z)}, GROUND)}
+	for x := X0; x <= X1; x += 1 {
+		draw_world_line({x, 0, 0}, {x, 0, game.GRID_D}, GROUND)
+		if int(x) % 2 == 0 {draw_world_line({x, 0, game.ROAD_END}, {x, 0, game.FAR_WALL}, GROUND)}
+	}
+	for z in ([?]f32{game.GRID_D, game.GRID_D + 0.15, game.ROAD_END - 0.15, game.ROAD_END}) {
+		draw_world_line({X0, 0, z}, {X1, 0, z}, KERB)
+	}
+	mid := f32(game.GRID_D + game.ROAD_END) / 2
+	for x := X0; x < X1; x += 3 {draw_world_line({x, 0, mid}, {x + 1.4, 0, mid}, KERB)}
+	for l in state.litter[:min(state.litter_n, game.MAX_LITTER)] {
+		c, s := math.cos(l.turn), math.sin(l.turn)
+		q: [4]V3
+		for &v, i in q {
+			a: f32 = 0.105 if i == 0 || i == 3 else -0.105
+			b: f32 = 0.148 if i < 2 else -0.148
+			v = {l.x + a * c - b * s, 0.005, l.z + a * s + b * c}
+		}
+		draw_world_poly(q[:], 1, LITTER)
+	}
+}
+
+// A row of shops along z = wz, seen only from its own side (dir +1 when the street is at greater z).
+draw_shops :: proc(wz, dir: f32) {
+	if (cam.pos.z - wz) * dir <= 0 {return}
+	rect :: proc(x0, x1, y0, y1, z: f32, rgb: u32) {
+		q := [4]V3{{x0, y0, z}, {x1, y0, z}, {x1, y1, z}, {x0, y1, z}}
+		draw_world_poly(q[:], 1, rgb)
+	}
+	n := 0
+	for x := X0; x < X1; x += 4 {
+		h := WALL_H + 0.5 * f32((n * 7) % 3)
+		rect(x, x + 4, 0, h, wz, WALL_LINE)
+		rect(x + 0.3, x + 2.5, 0.6, 2.3, wz, WALL_DIM) // the shop window
+		rect(x + 2.8, x + 3.7, 0, 2.3, wz, WALL_DIM) // the door
+		rect(x + 0.2, x + 3.8, 2.5, 3.0, wz, WALL_DIM) // the sign, with nothing on it
+		for w in 0 ..< 2 {rect(x + 0.6 + f32(w) * 1.7, x + 1.6 + f32(w) * 1.7, 3.4, 4.2, wz, WALL_DIM)}
+		n += 1
+	}
+}
+
+CARTON_W :: 0.4
+CARTON_H :: 0.28
+CARTON_COLS :: 5
+
+// Twenty cartons, five across and four high. They go from the top, the right-hand end first.
+draw_cartons :: proc() {
+	left := game.cartons_left(&state)
+	faced := state.phase == .Play && game.facing_cartons(&state) && game.target(&state) < 0
+	rgb: u32 = HILITE if faced else CARD
+	// Columns far to near from the camera, each from the bottom up.
+	cols := [CARTON_COLS]int{0, 1, 2, 3, 4}
+	mid :: proc(c: int) -> f32 {return f32(game.CARTON_X) + (f32(c) + 0.5) * CARTON_W}
+	for i in 1 ..< CARTON_COLS {
+		for j := i; j > 0 && abs(mid(cols[j]) - cam.pos.x) > abs(mid(cols[j - 1]) - cam.pos.x); j -= 1 {
+			cols[j], cols[j - 1] = cols[j - 1], cols[j]
+		}
+	}
+	for c in cols {
+		for r in 0 ..< game.CARTONS / CARTON_COLS {
+			if r * CARTON_COLS + c >= left {break}
+			x, y := mid(c) - CARTON_W / 2, f32(r) * CARTON_H
+			draw_world_box({x + 0.01, y, 0.12}, {x + CARTON_W - 0.01, y + CARTON_H, 0.62}, 1, rgb)
+			draw_world_line({x + CARTON_W / 2, y + CARTON_H - 0.08, 0.625}, {x + CARTON_W / 2, y + CARTON_H, 0.625}, rgb) // tape
+		}
+	}
+}
+
+// --- People ----------------------------------------------------------------------------------
+
+// Parts of one figure, collected and drawn far to near.
+Part :: struct {
+	c:    [8]V3, // world corners, indexed as draw_cam_box wants
+	rgb:  u32,
+	dist: f32,
+}
+parts: [12]Part
+part_n: int
+
+Pose :: struct {
+	at:   V3,
+	f, r: V3,
+	h:    f32, // height over 1.7 m
+	rgb:  u32,
+}
+
+// A box on a figure: y0 to y1 up, w wide, d deep, off to one side; its bottom and top may sit at different
+// distances forward, which is how a limb swings.
+limb :: proc(p: Pose, y0, y1, w, d, side, fwd0, fwd1: f32, rgb: u32) {
+	if part_n >= len(parts) {return}
+	part := &parts[part_n]
+	part_n += 1
+	centre: V3
+	for i in 0 ..< 8 {
+		s := side + (w / 2 if i & 1 != 0 else -w / 2)
+		up := i & 2 != 0
+		fw := (fwd1 if up else fwd0) + (d / 2 if i & 4 != 0 else -d / 2)
+		v := p.at + p.r * s + p.f * fw
+		v.y = (y1 if up else y0) * p.h
+		part.c[i] = v
+		centre += v / 8
+	}
+	part.rgb = rgb
+	e := centre - cam.pos
+	part.dist = e.x * e.x + e.y * e.y + e.z * e.z
+}
+
+Figure :: struct {
+	x, z, fx, fz: f32,
+	look:         u32,
+	phase:        f32,
+	moving:       bool,
+	reading:      bool, // a flyer held up to the face
+	flyer:        bool, // carried at the side
+	offering:     bool, // an arm held out with a flyer in it
+	stack:        bool, // a stack under the other arm
+	bowed:        bool, // head down
+	rgb:          u32,
+}
+
+draw_figure :: proc(fg: Figure) {
+	part_n = 0
+	p := Pose{at = {fg.x, 0, fg.z}, f = {fg.fx, 0, fg.fz}, r = {-fg.fz, 0, fg.fx}, h = 0.9 + 0.2 * f32((fg.look >> 4) & 15) / 15, rgb = fg.rgb}
+	wide := 0.34 + 0.1 * f32((fg.look >> 8) & 7) / 7
+	sw: f32 = 0.24 * math.sin(fg.phase) if fg.moving else 0
+	limb(p, 0, 0.82, 0.13, 0.14, -0.09, sw, 0, fg.rgb)
+	limb(p, 0, 0.82, 0.13, 0.14, 0.09, -sw, 0, fg.rgb)
+	if (fg.look >> 11) & 3 == 0 { 	// a long coat
+		limb(p, 0.5, 1.42, wide + 0.04, 0.26, 0, 0, 0, fg.rgb)
+	} else {
+		limb(p, 0.82, 1.42, wide, 0.22, 0, 0, 0, fg.rgb)
+	}
+	nod: f32 = 0.08 if fg.bowed || fg.reading else 0
+	limb(p, 1.46 - nod, 1.7 - nod, 0.19, 0.2, 0, nod, nod, fg.rgb)
+	if (fg.look >> 13) & 3 == 0 {limb(p, 1.7 - nod, 1.78 - nod, 0.25, 0.27, 0, nod, nod, fg.rgb)} // a hat
+	arm := wide / 2 + 0.06
+	switch {
+	case fg.reading:
+		limb(p, 1.12, 1.38, 0.09, 0.1, -arm + 0.04, 0.26, 0, fg.rgb)
+		limb(p, 1.12, 1.38, 0.09, 0.1, arm - 0.04, 0.26, 0, fg.rgb)
+		limb(p, 1.12, 1.42, 0.21, 0.01, 0, 0.34, 0.36, PAPER)
+	case fg.offering:
+		limb(p, 1.1, 1.38, 0.09, 0.1, arm - 0.03, 0.42, 0, fg.rgb)
+		limb(p, 1.08, 1.36, 0.21, 0.01, arm - 0.03, 0.5, 0.52, PAPER)
+		limb(p, 0.85, 1.4, 0.09, 0.1, -arm, 0.12, 0, fg.rgb)
+	case:
+		limb(p, 0.8, 1.4, 0.09, 0.1, -arm, -sw * 0.8, 0, fg.rgb)
+		limb(p, 0.8, 1.4, 0.09, 0.1, arm, sw * 0.8, 0, fg.rgb)
+		if fg.flyer {limb(p, 0.58, 0.86, 0.01, 0.2, arm, sw * 0.8, sw * 0.8, PAPER)}
+	}
+	if fg.stack {
+		limb(p, 0.95, 1.07, 0.23, 0.3, -arm, 0.18, 0.18, PAPER)
+	} else if (fg.look >> 15) & 3 == 0 {
+		limb(p, 0.5, 0.78, 0.1, 0.3, -arm - 0.04, -sw * 0.8, 0, fg.rgb) // a bag
+	}
+	for i in 1 ..< part_n {
+		k := parts[i]
+		j := i - 1
+		for j >= 0 && parts[j].dist < k.dist {
+			parts[j + 1] = parts[j]
+			j -= 1
+		}
+		parts[j + 1] = k
+	}
+	for &q in parts[:part_n] {
+		c: [8]V3
+		for v, i in q.c {c[i] = to_cam(v)}
+		draw_cam_box(c, 1, q.rgb, false)
+	}
+}
+
+draw_person :: proc(p: ^game.Person, targeted: bool) {
+	fg := Figure {
+		x      = p.x,
+		z      = p.z,
+		fx     = p.dir,
+		look   = p.look,
+		phase  = p.phase,
+		flyer  = p.flyer,
+		rgb    = HILITE if targeted else FAR_PERSON if p.far else PERSON,
+		moving = p.mood == .Walking || p.mood == .Carrying || (p.mood == .Reacting && (p.t <= 0 || p.react == .Run || p.react == .Cry)),
+	}
+	fg.reading = p.mood == .Reading
+	fg.bowed = p.mood == .Reacting && p.react == .Cry
+	// Those who want another, and those who look back, turn to face you.
+	if (p.mood == .Waiting || p.mood == .Reacting && p.react == .Look_Back && p.t > 0) && !p.far {
+		dx, dz := cam.pos.x - p.x, cam.pos.z - p.z
+		if d := math.sqrt(dx * dx + dz * dz); d > 0.1 {fg.fx, fg.fz = dx / d, dz / d}
+	}
+	draw_figure(fg)
+}
+
+draw_helper :: proc(h: ^game.Helper) {
+	draw_figure({x = h.x, z = h.z, fx = h.fx, fz = h.fz, look = h.look, phase = h.phase, moving = h.moving && h.state != .Working, stack = h.stack > 0, offering = h.state == .Working && h.arm > 0.7, rgb = HELPER})
+}
+
+// Everything that stands up, drawn far to near by its distance on the ground.
+Thing :: struct {
+	kind: enum {Cartons, Person, Helper},
+	i:    int,
+	dist: f32,
+}
+
+draw_scene :: proc() {
+	g := &state
+	cam = make_cam(g)
+	draw_ground()
+	draw_shops(0, 1)
+	draw_shops(game.FAR_WALL, -1)
+	things: [game.MAX_PEOPLE + game.MAX_HELPERS + 1]Thing
+	n := 0
+	add :: proc(things: []Thing, n: ^int, t: Thing, x, z: f32) {
+		dx, dz := x - cam.pos.x, z - cam.pos.z
+		if dx * cam.f.x + dz * cam.f.z < 0.1 {return} // behind the camera
+		things[n^] = t
+		things[n^].dist = dx * dx + dz * dz
+		n^ += 1
+	}
+	// The cartons' nearest point: they are wide, and nothing gets behind them.
+	add(things[:], &n, {kind = .Cartons}, clamp(cam.pos.x, game.CARTON_X, game.CARTON_X + 2), 0.4)
+	for &p, i in g.people {if p.alive {add(things[:], &n, {kind = .Person, i = i}, p.x, p.z)}}
+	for &h, i in g.helpers {if h.alive {add(things[:], &n, {kind = .Helper, i = i}, h.x, h.z)}}
+	for i in 1 ..< n {
+		k := things[i]
+		j := i - 1
+		for j >= 0 && things[j].dist < k.dist {
+			things[j + 1] = things[j]
+			j -= 1
+		}
+		things[j + 1] = k
+	}
+	target := game.target(g) if g.phase == .Play && g.held > 0 else -1
+	for t in things[:n] {
+		switch t.kind {
+		case .Cartons:
+			draw_cartons()
+		case .Person:
+			draw_person(&g.people[t.i], t.i == target)
+		case .Helper:
+			draw_helper(&g.helpers[t.i])
+		}
+	}
+	if g.phase == .Play {
+		for t in things[:n] {if t.kind == .Person {draw_speech(&g.people[t.i])}}
+	}
+}
+
+draw_speech :: proc(p: ^game.Person) {
+	if p.say_t <= 0 {return}
+	c := to_cam({p.x, 1.95, p.z})
+	if c.z < 0.7 || c.z > 13 {return}
+	x, y := project(c)
+	if x < 12 || x > W - 12 {return}
+	draw_text(x, max(y, 34), p.say, DIM if p.far else HILITE, 1, true)
+}
+
+// The player's stack, low in the view, and the flyer going out on a held-out arm.
+draw_held :: proc() {
+	g := &state
+	if g.held > 0 {
+		thick := 0.012 + 0.09 * f32(g.held) / game.HAND_MAX
+		corners: [8]V3
+		for i in 0 ..< 8 {
+			corners[i] = {-0.5 if i & 1 == 0 else -0.24, -0.36 if i & 2 == 0 else -0.36 + thick, 0.9 if i & 4 == 0 else 1.2}
+		}
+		draw_cam_box(corners, 1, PAPER, false)
+	}
+	if g.arm > 0 {
+		k := math.sin(g.arm / game.ARM_TIME * math.PI) // out and back
+		z, y := 0.75 + 0.5 * k, -0.42 + 0.2 * k
+		q := [4]V3{{0.02, y - 0.13, z}, {0.23, y - 0.13, z}, {0.23, y + 0.13, z + 0.05}, {0.02, y + 0.13, z + 0.05}}
+		draw_cam_poly(q[:], BG, 1, PAPER)
+		// Print on it, too small to read.
+		for i in 0 ..< 4 {
+			ly := y + 0.08 - f32(i) * 0.05
+			x1, y1 := project({0.05, ly, z + 0.02})
+			x2, y2 := project({0.2 if i % 2 == 0 else 0.16, ly, z + 0.02})
+			line(x1, y1, x2, y2, DIM)
+		}
+	}
+}
+
+// --- HUD -------------------------------------------------------------------------------------
+
+text :: proc(x, y: f32, s: string, rgb: u32 = TEXT, scale: i32 = 1, centered := false) {
+	draw_text(x, y, s, rgb, scale, centered)
+}
+
+draw_hud :: proc() {
+	g := &state
+	buf: [64]u8
+	nbuf: [16]u8
+	#partial switch g.phase {
+	case .About:
+		fill_band(36, 130)
+		text(W / 2, 54, "ABOUT", HILITE, 2, true)
+		text(W / 2, 72, "Canvasser of SPLORR!!", TEXT, 1, true)
+		text(W / 2, 84, "A SPLORR!! game by TheGrumpyGameDev.", TEXT, 1, true)
+		text(W / 2, 100, "Made in Odin by an AI agent (Claude Code)", DIM, 1, true)
+		text(W / 2, 110, "at the author's direction.", DIM, 1, true)
+		text(W / 2, 126, "Font: m5x7 by Daniel Linssen (CC0).", DIM, 1, true)
+		text(W / 2, 152, "Press Space or click to go back", HILITE, 1, true)
+		return
+	case .Title:
+		fill_band(40, 140)
+		text(W / 2, 60, "CANVASSER OF SPLORR!!", HILITE, 2, true)
+		text(W / 2, 78, "Hand out 100,000 flyers.", TEXT, 1, true)
+		if g.handed > 0 {text(W / 2, 90, fmt.bprintf(buf[:], "So far: %s", game.commas(nbuf[:], g.handed)), TEXT, 1, true)}
+		if remote {
+			text(W / 2, 106, "Up/Down: walk   Left/Right: turn", DIM, 1, true)
+			text(W / 2, 116, "Rewind/Fast-forward: sidestep   Back: quit", DIM, 1, true)
+			text(W / 2, 126, "Select: hold out a flyer, or take more", DIM, 1, true)
+			text(W / 2, 150, "Press Select to start", HILITE, 1, true)
+		} else {
+			text(W / 2, 106, "Space: hold out a flyer, or take more from the cartons", DIM, 1, true)
+			text(W / 2, 116, "W/S or Up/Down: walk   Q/E or Left/Right: turn   A/D: sidestep", DIM, 1, true)
+			text(W / 2, 126, "Mouse: click sides to turn, top to walk, bottom for Space", DIM, 1, true)
+			text(W / 2, 150, "Press Space or click to continue" if g.handed > 0 else "Press Space or click to start", HILITE, 1, true)
+			text(W / 2, 170, "About: press I or click here", DIM, 1, true)
+		}
+		return
+	}
+	draw_held()
+	// The top line on a dark backing, with the count as a bar under it.
+	pts := [8]f32{0, 0, W, 0, W, 16, 0, 16}
+	poly(&pts[0], 4, BG, 0.85, BG, false)
+	text(4, 10, fmt.bprintf(buf[:], "%s / 100,000", game.commas(nbuf[:], g.handed)), HILITE)
+	if n := game.helping(g); n > 0 {
+		hbuf: [32]u8
+		text(W / 2, 10, fmt.bprintf(hbuf[:], "%d %s joined in", n, "has" if n == 1 else "have"), HELPER, 1, true)
+	}
+	cbuf: [24]u8
+	held := fmt.bprintf(cbuf[:], "In hand: %d", g.held)
+	text(W - 4 - 5 * f32(len(held)), 10, held, TEXT if g.held > 0 else CARD)
+	line(0, 15.5, W, 15.5, GROUND)
+	line(0, 15.5, W * f32(g.handed) / game.TOTAL, 15.5, HILITE)
+	if g.message != "" {
+		backed_line(H - 6, g.message, HILITE)
+	} else if d := game.describe(g); d != "" {
+		backed_line(H - 6, d, DIM)
+	}
+}
+
+// A centred line of text on a dark backing, so the scene's lines don't run through it (December 14, 2026,
+// after the playthrough found the box table's edge crossing its line). The width is estimated: m5x7 is
+// about 5 px a character.
+backed_line :: proc(y: f32, s: string, rgb: u32) {
+	w := f32(len(s)) * 5 + 12
+	x0, x1 := max(0, W / 2 - w / 2), min(W, W / 2 + w / 2)
+	pts := [8]f32{x0, y - 9, x1, y - 9, x1, y + 3, x0, y + 3}
+	poly(&pts[0], 4, BG, 0.85, BG, false)
+	text(W / 2, y, s, rgb, 1, true)
+}
+
+fill_band :: proc(y, h: f32) {
+	pts := [8]f32{0, y, W, y, W, y + h, 0, y + h}
+	poly(&pts[0], 4, BG, 0.85, BG, false)
+}
+
+draw :: proc() {
+	clear_screen(BG)
+	draw_scene()
+	draw_hud()
+}
