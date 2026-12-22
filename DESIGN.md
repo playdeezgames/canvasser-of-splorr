@@ -58,7 +58,11 @@ The ending is not in this file, because this repo is public: it is in the vault'
   the road to hand out their last stacks. They now bring them back to the cartons.
 - Every style finishes: 93 to 104 minutes for a keen player, 104 to 116 relaxed, 132 to 150 away half the time, about
   6 hours without ever answering the phone.
-- For the user: a run is about 6,000 to 11,000 button presses; $24,600 is left with nothing to buy; the longest gap
+- A run was 6,000 to 11,000 button presses. **The user, December 22, 2026: "Yes, hold Space".** Held down, the action
+  button (Space, Enter, a click or touch low in the middle, A on a gamepad) keeps handing out at the arm's speed. It
+  does only that: the cartons, the phone and the last flyer each want a press. A run is then about 600 presses and
+  takes as long as a keen player's.
+- For the user: $24,600 is left with nothing to buy; the longest gap
   with nobody joining and nothing bought is about four minutes for a keen or relaxed player.
 
 ## Not built yet

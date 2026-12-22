@@ -95,6 +95,13 @@ press :: proc "c" (cmd: i32) {
 	game.press(&state, game.Command(cmd))
 }
 
+// The action button (Space, a click low in the middle, A on a gamepad) went down or came up.
+@(export)
+hold :: proc "c" (on: b32) {
+	context = ctx
+	state.holding = bool(on)
+}
+
 // Back on a TV remote: from play back to the title (true); on the title, false so the host app exits.
 @(export)
 back :: proc "c" () -> b32 {
@@ -753,11 +760,13 @@ draw_hud :: proc() {
 			text(W / 2, 106, "Up/Down: walk   Left/Right: turn", DIM, 1, true)
 			text(W / 2, 116, "Rewind/Fast-forward: sidestep   Back: quit", DIM, 1, true)
 			text(W / 2, 126, "Select: hold out a flyer, or take more", DIM, 1, true)
+			text(W / 2, 136, "Keep Select held down to keep handing them out", DIM, 1, true)
 			text(W / 2, 150, "Press Select to start", HILITE, 1, true)
 		} else {
 			text(W / 2, 106, "Space: hold out a flyer, or take more from the cartons", DIM, 1, true)
 			text(W / 2, 116, "W/S or Up/Down: walk   Q/E or Left/Right: turn   A/D: sidestep", DIM, 1, true)
 			text(W / 2, 126, "Mouse: click sides to turn, top to walk, bottom for Space", DIM, 1, true)
+			text(W / 2, 136, "Keep Space held down to keep handing them out", DIM, 1, true)
 			text(W / 2, 150, "Press Space or click to continue" if g.handed > 0 else "Press Space or click to start", HILITE, 1, true)
 			text(W / 2, 170, "About: press I or click here", DIM, 1, true)
 		}

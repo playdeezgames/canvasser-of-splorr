@@ -198,6 +198,36 @@ longest_page :: proc(t: ^testing.T) {
 }
 
 @(test)
+held_button :: proc(t: ^testing.T) {
+	g := started(41)
+	g.holding = true
+	for _ in 0 ..< 60 * 60 {update(g, DT)}
+	testing.expect(t, g.by_you > 30, "a minute of holding hands out most of a stack")
+	testing.expect(t, g.held < STACKS[0])
+
+	g.facing = .North // the cartons want a press
+	g.held = 0
+	for _ in 0 ..< 60 {update(g, DT)}
+	testing.expect_value(t, g.held, 0)
+
+	g.px = PHONE_X // and so does the phone
+	for _ in 0 ..< 60 {update(g, DT)}
+	testing.expect(t, !g.on_phone)
+	press(g, .Action)
+	testing.expect(t, g.on_phone)
+	spent := g.spent
+	for _ in 0 ..< 120 {update(g, DT)}
+	testing.expect_value(t, g.spent, spent) // holding never buys
+	g.on_phone = false
+
+	g.facing, g.px = .South, 6
+	g.handed, g.held = TOTAL - 1, 1 // nor gives away the last one
+	for &h in g.helpers {h = {}}
+	for _ in 0 ..< 60 * 20 {update(g, DT)}
+	testing.expect_value(t, g.handed, TOTAL - 1)
+}
+
+@(test)
 leftovers_come_back :: proc(t: ^testing.T) {
 	// The cartons empty and the player with none: the helpers bring theirs back within half a minute.
 	g := started(77)

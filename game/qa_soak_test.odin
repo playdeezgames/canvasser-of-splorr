@@ -14,6 +14,7 @@ Style :: struct {
 	gap:      f32, // between presses
 	shop:     f32, // seconds between trips to the phone; 0 never goes
 	idle:     f32, // of every ten minutes, how many are spent away from the keyboard
+	hold:     bool, // keeps the button down instead of pressing for each
 	joinless: bool, // only the phone and the cartons: stops handing out once ten have joined
 }
 
@@ -46,6 +47,7 @@ stand_at :: proc(b: ^Bot, x: int, gap: f32) -> bool {
 
 bot_step :: proc(b: ^Bot, s: Style) {
 	g := b.g
+	if g.facing != .South || g.held == 0 {g.holding = false}
 	if g.reading {tap(b, .Action, 2); return}
 	if g.on_phone {
 		list: [len(Upgrade)]Upgrade
@@ -71,6 +73,10 @@ bot_step :: proc(b: ^Bot, s: Style) {
 	}
 	if s.joinless && g.joined >= 10 && stock(g) > 0 {return}
 	if !face(b, .South, s.gap) {return}
+	if s.hold && !last_in_hand(g) {
+		if !g.holding {g.holding = true; b.presses += 1}
+		return
+	}
 	if target(g) >= 0 && g.arm <= 0 {tap(b, .Action, s.gap)}
 }
 
@@ -114,6 +120,8 @@ when QA_SOAK {
 	@(test) soak_relaxed_3 :: proc(t: ^testing.T) {run_style(t, {name = "relaxed", gap = 1.0, shop = 90}, 314187)}
 	@(test) soak_away_1 :: proc(t: ^testing.T) {run_style(t, {name = "away half", gap = 0.6, shop = 30, idle = 5}, 1299709)}
 	@(test) soak_away_2 :: proc(t: ^testing.T) {run_style(t, {name = "away half", gap = 0.6, shop = 30, idle = 5}, 2599418)}
+	@(test) soak_hold_1 :: proc(t: ^testing.T) {run_style(t, {name = "holds", gap = 0.6, shop = 30, hold = true}, 8080)}
+	@(test) soak_hold_2 :: proc(t: ^testing.T) {run_style(t, {name = "holds", gap = 0.6, shop = 30, hold = true}, 9090)}
 	@(test) soak_no_phone_1 :: proc(t: ^testing.T) {run_style(t, {name = "no phone", gap = 0.6}, 4242)}
 	@(test) soak_lets_them_1 :: proc(t: ^testing.T) {run_style(t, {name = "lets them", gap = 0.6, shop = 30, joinless = true}, 555)}
 
@@ -134,6 +142,7 @@ when QA_SOAK {
 			for i in 0 ..< 30 * 60 * 12 {
 				update(g, SOAK_DT)
 				take_sounds(g)
+				if i % 40 == 0 {g.holding = pick(&r, 2) == 0}
 				if i % 6 == 0 {press(g, Command(pick(&r, len(Command))))}
 				if g.handed + g.held + stock(g) > TOTAL || g.held > hand_max(g) || cash(g) < 0 || !can_stand(g.px, g.pz) {
 					testing.expectf(t, false, "mash seed %d broke at %d", seed, g.handed)

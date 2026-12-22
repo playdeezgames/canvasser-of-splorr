@@ -103,6 +103,7 @@ Game :: struct {
 	pick:        int, // the row chosen on the phone
 	bought:      [len(Upgrade)]Upgrade, // in the order each was first bought
 	bought_n:    int,
+	holding:     bool, // the action button is held down
 	closing:     bool, // the cartons have run out once
 	reading:     bool, // the last flyer, held up
 	over_t:      f32, // since the last one was handed out
@@ -394,6 +395,9 @@ update :: proc(g: ^Game, dt: f32) {
 			g.message_t -= dt
 			if g.message_t <= 0 {g.message = ""}
 		}
+		// Held down, the button keeps handing out as fast as the arm goes. It does only that: the phone, the
+		// cartons and the last flyer each want a press of their own.
+		if g.holding && g.arm <= 0 && !g.on_phone && !g.reading && !last_in_hand(g) && target(g) >= 0 {act(g)}
 		update_helpers(g, dt)
 		update_phone(g)
 	}

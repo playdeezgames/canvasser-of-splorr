@@ -7,7 +7,7 @@
 <style>
   html, body { margin: 0; height: 100%; background: #050a07; color: #6f9a7a; font: 12px/1.4 monospace; }
   body { display: flex; flex-direction: column; align-items: center; justify-content: center; }
-  canvas { touch-action: none; display: block; }
+  canvas { touch-action: none; display: block; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   footer { margin-top: 8px; text-align: center; max-width: 90vw; }
   footer a { color: #d8f5dc; }
 </style>
@@ -186,12 +186,27 @@
     KeyI: ABOUT, // the About screen, from the title
   };
   const send = (cmd) => { if (ex().press) ex().press(cmd); };
+  // The action button held down keeps handing out flyers. Several things can hold it; it is up when none do.
+  const holders = new Set();
+  const hold = (who, on) => {
+    if (on) holders.add(who); else holders.delete(who);
+    if (ex().hold) ex().hold(holders.size > 0);
+  };
+  const letGo = () => { holders.clear(); hold("", false); };
+  addEventListener("keyup", (e) => { if (KEYS[e.code] === ACTION) hold(e.code, false); });
+  addEventListener("pointerup", (e) => hold("pointer" + e.pointerId, false));
+  addEventListener("pointercancel", (e) => hold("pointer" + e.pointerId, false));
+  addEventListener("blur", letGo);
+  // A long touch would otherwise open the browser's menu and end the hold.
+  cv.addEventListener("contextmenu", (e) => e.preventDefault());
+  document.addEventListener("visibilitychange", () => { if (document.hidden) letGo(); });
   addEventListener("keydown", (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const cmd = KEYS[e.code];
     if (cmd === undefined) return;
     e.preventDefault();
     if (!e.repeat || cmd <= BACK) send(cmd); // held arrows keep walking
+    if (cmd === ACTION && !e.repeat) hold(e.code, true);
   });
   // Touch or click: left quarter turns left, right quarter turns right, the middle's top half walks
   // forward and its bottom half is the action (use whatever is faced). The whole page listens, not
@@ -208,7 +223,8 @@
     if (ex().on_title && ex().on_title() && y > 0.8) send(ABOUT);
     else if (x < 0.25) send(TURN_LEFT);
     else if (x > 0.75) send(TURN_RIGHT);
-    else send(y < 0.5 ? FORWARD : ACTION);
+    else if (y < 0.5) send(FORWARD);
+    else { send(ACTION); hold("pointer" + e.pointerId, true); }
   });
   // Gamepad: d-pad or left stick to walk and turn, shoulders to sidestep, A for the action.
   const padWas = {};
@@ -227,6 +243,7 @@
       if (b(5)) now[STRAFE_RIGHT] = true;
     }
     for (const k in now) if (!padWas[k]) send(+k);
+    if (!!now[ACTION] !== !!padWas[ACTION]) hold("pad", !!now[ACTION]);
     for (const k in padWas) delete padWas[k];
     Object.assign(padWas, now);
     requestAnimationFrame(pollPad);
