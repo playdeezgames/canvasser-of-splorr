@@ -62,8 +62,24 @@ The ending is not in this file, because this repo is public: it is in the vault'
   button (Space, Enter, a click or touch low in the middle, A on a gamepad) keeps handing out at the arm's speed. It
   does only that: the cartons, the phone and the last flyer each want a press. A run is then about 600 presses and
   takes as long as a keen player's.
-- For the user: $24,600 is left with nothing to buy; the longest gap
+- For the user (since answered, see Litter): $24,600 is left with nothing to buy; the longest gap
   with nobody joining and nothing bought is about four minutes for a keen or relaxed player.
+
+## Litter (December 23, 2026)
+
+The money sink. The user: "i like the street sweeper idea, but lets also have occasional fines for litter."
+Rules in `game/litter.odin`.
+
+- **Litter** is what people drop, and with the plane, one in twelve of what it drops. Up to 160 on the ground.
+- **The warden** (red) comes every 3 to 5 minutes once 500 are handed out, counts what is on the ground beside the
+  player and fines them per flyer: $1 each at first, about $40 by the end. Under ten on the ground: "Very tidy."
+- **A fine is at most a quarter of the cash, and a quarter of what came in since the last visit.** Without the second
+  limit a player who leaves it to the helpers is fined faster than they can save and never finishes (found by
+  `tools/qa-soak.sh`).
+- **The sweeper** (blue) is rung for from the phone, last above "Hang up", for half of what the ground is worth to
+  the warden. One pass from end to end; people go on dropping them behind.
+- Over whole games: a player who never sweeps is fined about $7,000 to $18,000; one who sweeps often pays about $10,500
+  for 25 sweeps and $3,000 in fines. Everything can still be bought, with $4,000 to $18,000 left where it was $24,600.
 
 ## Not built yet
 

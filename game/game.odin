@@ -41,7 +41,7 @@ DIR_DZ := [Dir]int{.North = -1, .East = 0, .South = 1, .West = 0}
 
 Command :: enum {Forward, Back, Turn_Left, Turn_Right, Strafe_Left, Strafe_Right, Action, About}
 Phase :: enum {Title, About, Play}
-Sound :: enum {Step, Bump, Take, Refuse, Refill, Litter, Join, Round, Ring, Buy}
+Sound :: enum {Step, Bump, Take, Refuse, Refill, Litter, Join, Round, Ring, Buy, Whistle, Fine, Sweep}
 
 // What someone is doing. A flyer goes Carrying (walking off with it), Reading (stopped), then a reaction.
 Mood :: enum u8 {Walking, Carrying, Reading, Reacting, Waiting}
@@ -112,7 +112,15 @@ Game :: struct {
 	people:      [MAX_PEOPLE]Person,
 	helpers:     [MAX_HELPERS]Helper,
 	litter:      [MAX_LITTER]Litter,
-	litter_n:    int, // ever dropped; the oldest are swept as new ones land
+	litter_n:    int, // on the ground now
+	litter_old:  int, // the next to go when there is no room for more
+	plane_part:  f32, // toward the next flyer the plane leaves lying
+	warden:      Warden,
+	sweeper:     Sweeper,
+	fined:       int, // in all; part of spent
+	fined_at:    int, // handed out at the last visit
+	last_fine:   int, // shown while fine_t runs
+	fine_t:      f32,
 	near_t:      f32,
 	far_t:       f32,
 	message:     string,
@@ -400,6 +408,8 @@ update :: proc(g: ^Game, dt: f32) {
 		if g.holding && g.arm <= 0 && !g.on_phone && !g.reading && !last_in_hand(g) && target(g) >= 0 {act(g)}
 		update_helpers(g, dt)
 		update_phone(g)
+		g.fine_t = max(0, g.fine_t - dt)
+		update_litter(g, dt)
 	}
 	update_street(g, dt)
 }
@@ -491,8 +501,7 @@ update_person :: proc(g: ^Game, p: ^Person, dt: f32) {
 
 drop :: proc(g: ^Game, p: ^Person) {
 	p.flyer = false
-	g.litter[g.litter_n % MAX_LITTER] = {p.x - p.dir * 0.2, p.z, roll(g) * 3.14}
-	g.litter_n += 1
+	add_litter(g, p.x - p.dir * 0.2, p.z)
 	x, _ := player_pos(g)
 	if !p.far && abs(p.x - x) < 7 {sound(g, .Litter)}
 }
@@ -663,6 +672,13 @@ update_helpers :: proc(g: ^Game, dt: f32) {
 		}
 	}
 	g.away_part += (away + bulk_rate(g)) * dt
+	if g.level[.Plane] > 0 {
+		g.plane_part += PLANE_RATE * dt / PLANE_LITTER
+		if g.plane_part >= 1 {
+			g.plane_part -= 1
+			add_litter(g, STREET_LO + roll(g) * (STREET_HI - STREET_LO), 1 + 10.5 * roll(g))
+		}
+	}
 	for g.away_part >= 1 && stock(g) > 0 {
 		g.away_part -= 1
 		count_one(g)
@@ -676,7 +692,7 @@ reached_cartons :: proc(h: ^Helper) -> bool {
 
 // --- Saving ----------------------------------------------------------------------------------
 
-SAVE_VERSION :: 3
+SAVE_VERSION :: 4
 Save :: struct {
 	version, handed, by_you, joined, held, litter: i32,
 	time:                                         f32,
@@ -685,12 +701,15 @@ Save :: struct {
 	level:                                        [Upgrade]u8,
 	// Version 2 ends here.
 	bought:                                       [len(Upgrade)]u8, // an Upgrade plus one; 0 for none
+	// Version 3 ends here.
+	fined:                                        i32,
 }
 SAVE_1_SIZE :: 28
 SAVE_2_SIZE :: 44
+SAVE_3_SIZE :: 56
 
 to_save :: proc(g: ^Game) -> (s: Save) {
-	s = {version = SAVE_VERSION, handed = i32(g.handed), by_you = i32(g.by_you), joined = i32(g.joined), held = i32(g.held), litter = i32(min(g.litter_n, 1 << 30)), time = g.time, spent = i32(g.spent)}
+	s = {version = SAVE_VERSION, handed = i32(g.handed), by_you = i32(g.by_you), joined = i32(g.joined), held = i32(g.held), litter = i32(g.litter_n), fined = i32(g.fined), time = g.time, spent = i32(g.spent)}
 	for u in Upgrade {s.level[u] = u8(g.level[u])}
 	for u, i in g.bought[:g.bought_n] {s.bought[i] = u8(u) + 1}
 	return
@@ -704,6 +723,8 @@ from_save :: proc(g: ^Game, s: Save, seed: u64, size := size_of(Save)) -> bool {
 		if size != SAVE_1_SIZE {return false}
 	case 2:
 		if size != SAVE_2_SIZE {return false}
+	case 3:
+		if size != SAVE_3_SIZE {return false}
 	case SAVE_VERSION:
 		if size != size_of(Save) {return false}
 	case:
@@ -711,7 +732,7 @@ from_save :: proc(g: ^Game, s: Save, seed: u64, size := size_of(Save)) -> bool {
 	}
 	seen: bit_set[Upgrade]
 	for u in Upgrade {if int(s.level[u]) > CATALOGUE[u].levels {return false}}
-	if s.version == SAVE_VERSION {
+	if s.version >= 3 {
 		for b in s.bought {
 			if b == 0 {break}
 			if int(b) > len(Upgrade) || Upgrade(b - 1) in seen {return false}
@@ -721,15 +742,19 @@ from_save :: proc(g: ^Game, s: Save, seed: u64, size := size_of(Save)) -> bool {
 	}
 	if s.handed < 0 || s.handed > TOTAL || s.by_you < 0 || s.by_you > s.handed || s.spent < 0 || s.spent > s.handed {return false}
 	if s.joined < 0 || s.joined > s.handed || s.held < 0 || int(s.held) > STACKS[s.level[.Stack]] || s.handed + s.held > TOTAL {return false}
+	if s.version == SAVE_VERSION && (s.fined < 0 || s.fined > s.spent) {return false}
 	if s.litter < 0 || !(s.time >= 0 && s.time < 1e9) {return false}
 	g^ = new_game(seed)
 	g.handed, g.by_you, g.joined, g.held, g.time = int(s.handed), int(s.by_you), int(s.joined), int(s.held), s.time
 	g.spent = int(s.spent)
+	if s.version == SAVE_VERSION {g.fined = int(s.fined)}
+	g.fined_at = g.handed
+	g.warden.t = 60 // time to settle in before the next visit
 	for u in Upgrade {
 		g.level[u] = int(s.level[u])
 		if unlocked(g, u) && s.version > 1 {g.rung += {u}} // heard already
 	}
-	if s.version == SAVE_VERSION {
+	if s.version >= 3 {
 		for b in s.bought {if b > 0 {add_bought(g, Upgrade(b - 1))}}
 	} else {
 		for u in Upgrade {if g.level[u] > 0 {add_bought(g, u)}} // the order was not kept
@@ -744,8 +769,7 @@ from_save :: proc(g: ^Game, s: Save, seed: u64, size := size_of(Save)) -> bool {
 	for _ in 0 ..< min(int(s.litter), MAX_LITTER) {
 		far := roll(g) < 0.3
 		z := 9.3 + 2.4 * roll(g) if far else 1.1 + 2.7 * roll(g)
-		g.litter[g.litter_n] = {STREET_LO + roll(g) * (STREET_HI - STREET_LO), z, roll(g) * 3.14}
-		g.litter_n += 1
+		add_litter(g, STREET_LO + roll(g) * (STREET_HI - STREET_LO), z)
 	}
 	return true
 }

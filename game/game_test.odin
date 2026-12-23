@@ -227,6 +227,70 @@ held_button :: proc(t: ^testing.T) {
 	testing.expect_value(t, g.handed, TOTAL - 1)
 }
 
+litter_game :: proc(seed: u64, handed, pieces: int) -> ^Game {
+	g := started(seed)
+	g.handed, g.by_you, g.held = handed, handed, 0
+	for u in Upgrade {g.rung += {u}}
+	for i in 0 ..< pieces {add_litter(g, f32(i % 24) - 6, 2)}
+	return g
+}
+
+@(test)
+warden_fines :: proc(t: ^testing.T) {
+	g := litter_game(3, 20_000, 100)
+	want := fine(g)
+	testing.expect_value(t, want, 260)
+	for i in 0 ..< 60 * 60 {
+		update(g, DT)
+		if g.fined > 0 {break}
+	}
+	testing.expect(t, g.fined >= want && g.fined < want * 2) // more may be dropped while they walk over
+	testing.expect_value(t, g.fined, g.spent)
+	for _ in 0 ..< 60 * 60 {update(g, DT)}
+	testing.expect_value(t, g.warden.state, Warden_State.Away)
+
+	g = litter_game(3, 20_000, 100) // never more than a quarter of what the player has
+	g.spent = 19_900
+	testing.expect_value(t, fine(g), 25)
+	g.spent = 20_000
+	testing.expect_value(t, fine(g), 0)
+
+	g = litter_game(3, 100, 100) // nobody comes this early
+	for _ in 0 ..< 60 * 60 {update(g, DT)}
+	testing.expect_value(t, g.fined, 0)
+	testing.expect(t, !sweeper_for_hire(g))
+}
+
+@(test)
+sweeper_clears :: proc(t: ^testing.T) {
+	g := litter_game(8, 20_000, 150)
+	g.warden.t = 1000
+	price := sweep_price(g)
+	testing.expect_value(t, price, 195)
+	g.px, g.facing = PHONE_X, .North
+	press(g, .Action)
+	press(g, .Forward) // hanging up
+	press(g, .Forward) // the sweeper, just above it
+	press(g, .Action)
+	testing.expect(t, g.sweeper.here)
+	testing.expect_value(t, g.spent, price)
+	press(g, .Action) // one at a time: this row is hanging up now
+	testing.expect_value(t, g.spent, price)
+	testing.expect(t, !g.on_phone)
+	for _ in 0 ..< 60 * 14 {update(g, DT)}
+	testing.expect(t, !g.sweeper.here)
+	testing.expect(t, g.litter_n < 20)
+}
+
+@(test)
+litter_overflows :: proc(t: ^testing.T) {
+	g := litter_game(2, 1_000, 0)
+	for i in 0 ..< MAX_LITTER + 5 {add_litter(g, f32(i), 2)}
+	testing.expect_value(t, g.litter_n, MAX_LITTER)
+	testing.expect_value(t, g.litter[4].x, f32(MAX_LITTER + 4))
+	testing.expect_value(t, g.litter[5].x, 5)
+}
+
 @(test)
 leftovers_come_back :: proc(t: ^testing.T) {
 	// The cartons empty and the player with none: the helpers bring theirs back within half a minute.
@@ -306,6 +370,14 @@ old_saves :: proc(t: ^testing.T) {
 	testing.expect_value(t, h.bought_n, 2)
 	three := to_save(&h)
 	testing.expect(t, from_save(&h, three, 5))
+	testing.expect_value(t, offset_of(Save, fined), SAVE_3_SIZE)
+	live := three
+	live.version, live.fined = 3, 0
+	testing.expect(t, from_save(&h, live, 5, SAVE_3_SIZE))
+	testing.expect_value(t, h.bought_n, 2)
+	three.fined = three.spent + 1
+	testing.expect(t, !from_save(&h, three, 5))
+	three.fined = 0
 	three.bought[1] = three.bought[0]
 	testing.expect(t, !from_save(&h, three, 5))
 }

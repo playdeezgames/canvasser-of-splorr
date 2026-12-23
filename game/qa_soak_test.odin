@@ -15,13 +15,14 @@ Style :: struct {
 	shop:     f32, // seconds between trips to the phone; 0 never goes
 	idle:     f32, // of every ten minutes, how many are spent away from the keyboard
 	hold:     bool, // keeps the button down instead of pressing for each
+	sweeps:   bool, // rings for the sweeper when the warden is coming
 	joinless: bool, // only the phone and the cartons: stops handing out once ten have joined
 }
 
 Bot :: struct {
 	g:                  ^Game,
 	wait, shop_t:       f32,
-	presses, out_waits: int,
+	presses, swept, sweeps: int,
 	dry, dry_max:       f32, // seconds with an empty hand and nothing to do about it
 }
 
@@ -54,6 +55,13 @@ bot_step :: proc(b: ^Bot, s: Style) {
 		n := offers(g, &list)
 		best := -1
 		for u, i in list[:n] {if price(g, u) <= cash(g) && (best < 0 || price(g, u) < price(g, list[best])) {best = i}}
+		if s.sweeps && best < 0 && sweeper_for_hire(g) && sweep_price(g) <= cash(g) {
+			if g.pick != n {tap(b, .Back, s.gap); return}
+			b.swept += sweep_price(g)
+			b.sweeps += 1
+			tap(b, .Action, s.gap)
+			return
+		}
 		if best < 0 {tap(b, .Turn_Left, s.gap); b.shop_t = s.shop; return}
 		if g.pick != best {tap(b, .Back, s.gap); return}
 		tap(b, .Action, s.gap)
@@ -62,6 +70,7 @@ bot_step :: proc(b: ^Bot, s: Style) {
 	if s.shop > 0 && b.shop_t <= 0 && g.handed < TOTAL - 1 {
 		can := false
 		for u in Upgrade {if for_sale(g, u) && price(g, u) <= cash(g) {can = true}}
+		if s.sweeps && g.litter_n > 80 && sweeper_for_hire(g) && sweep_price(g) <= cash(g) {can = true}
 		if !can {b.shop_t = 5} else {
 			if stand_at(b, PHONE_X, s.gap) {tap(b, .Action, s.gap)}
 			return
@@ -107,7 +116,7 @@ run_style :: proc(t: ^testing.T, s: Style, seed: u64) {
 	}
 	bought := 0
 	for u in Upgrade {bought += g.level[u]}
-	fmt.printfln("%-10s seed %d: %d handed in %d min, %d by you, %d presses, %d joined, %d bought, $%d over; quietest %ds (ended at minute %d); waited %ds with nothing to hand out", s.name, seed, g.handed, int(secs / 60), g.by_you, b.presses, g.joined, bought, cash(g), int(quiet_max), int(quiet_at / 60), int(b.dry_max))
+	fmt.printfln("%-10s seed %d: %d handed in %d min, %d by you, %d presses, %d joined, %d bought, $%d over, $%d fined, %d sweeps $%d; quietest %ds (ended at minute %d); waited %ds with nothing to hand out", s.name, seed, g.handed, int(secs / 60), g.by_you, b.presses, g.joined, bought, cash(g), g.fined, b.sweeps, b.swept, int(quiet_max), int(quiet_at / 60), int(b.dry_max))
 	testing.expectf(t, g.handed == TOTAL, "%s never finished", s.name)
 }
 
@@ -122,6 +131,8 @@ when QA_SOAK {
 	@(test) soak_away_2 :: proc(t: ^testing.T) {run_style(t, {name = "away half", gap = 0.6, shop = 30, idle = 5}, 2599418)}
 	@(test) soak_hold_1 :: proc(t: ^testing.T) {run_style(t, {name = "holds", gap = 0.6, shop = 30, hold = true}, 8080)}
 	@(test) soak_hold_2 :: proc(t: ^testing.T) {run_style(t, {name = "holds", gap = 0.6, shop = 30, hold = true}, 9090)}
+	@(test) soak_sweeps_1 :: proc(t: ^testing.T) {run_style(t, {name = "sweeps", gap = 0.5, shop = 30, hold = true, sweeps = true}, 111)}
+	@(test) soak_sweeps_2 :: proc(t: ^testing.T) {run_style(t, {name = "sweeps", gap = 0.5, shop = 30, hold = true, sweeps = true}, 222)}
 	@(test) soak_no_phone_1 :: proc(t: ^testing.T) {run_style(t, {name = "no phone", gap = 0.6}, 4242)}
 	@(test) soak_lets_them_1 :: proc(t: ^testing.T) {run_style(t, {name = "lets them", gap = 0.6, shop = 30, joinless = true}, 555)}
 

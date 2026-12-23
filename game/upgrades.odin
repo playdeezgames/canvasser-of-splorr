@@ -99,13 +99,24 @@ update_phone :: proc(g: ^Game) {
 phone_press :: proc(g: ^Game, c: Command) {
 	list: [len(Upgrade)]Upgrade
 	n := offers(g, &list)
-	rows := n + 1 // the last row hangs up
+	sweep := sweeper_for_hire(g) // after the upgrades
+	rows := n + (2 if sweep else 1) // the last row hangs up
+	g.pick = min(g.pick, rows - 1) // what is offered can change while the phone is up
 	switch c {
 	case .Forward:
 		g.pick = (g.pick + rows - 1) % rows
 	case .Back:
 		g.pick = (g.pick + 1) % rows
 	case .Action:
+		if sweep && g.pick == n {
+			if hire_sweeper(g) {
+				g.message = ""
+			} else {
+				say(g, "Yer short of money.")
+				sound(g, .Bump)
+			}
+			return
+		}
 		if g.pick >= n {
 			g.on_phone = false
 			return

@@ -48,6 +48,7 @@ HELPER :: 0xc8a2ff
 CARD :: 0xf2c14e
 PAPER :: 0xffffff
 PHONE :: 0x5ac8fa
+WARDEN :: 0xff5c5c
 PHONE_DIM :: 0x2f7ea3
 LITTER :: 0x9fb5a6
 HILITE :: 0xffffff
@@ -161,6 +162,13 @@ qa_set :: proc "c" (handed, by_you, joined, held: i32) -> b32 {
 	state.phase = .Play
 	draw()
 	return b32(ok)
+}
+
+// QA: the warden's next visit starts now.
+@(export)
+qa_warden :: proc "c" () {
+	context = ctx
+	state.warden = {}
 }
 
 // QA: sets one upgrade's level (in Upgrade order), without paying.
@@ -308,7 +316,7 @@ draw_ground :: proc() {
 	}
 	mid := f32(game.GRID_D + game.ROAD_END) / 2
 	for x := X0; x < X1; x += 3 {draw_world_line({x, 0, mid}, {x + 1.4, 0, mid}, KERB)}
-	for l in state.litter[:min(state.litter_n, game.MAX_LITTER)] {
+	for l in state.litter[:state.litter_n] {
 		c, s := math.cos(l.turn), math.sin(l.turn)
 		q: [4]V3
 		for &v, i in q {
@@ -576,9 +584,29 @@ draw_helper :: proc(h: ^game.Helper) {
 	draw_figure({x = h.x, z = h.z, fx = h.fx, fz = h.fz, look = h.look, phase = h.phase, moving = h.moving && h.state != .Working, stack = h.stack > 0, offering = h.state == .Working && h.arm > 0.7, rgb = HELPER})
 }
 
+draw_warden :: proc() {
+	w := &state.warden
+	fg := Figure{x = w.x, z = w.z, fx = w.dir, look = 0x8880 | 1 << 11, phase = w.phase, moving = w.state != .Counting, rgb = WARDEN}
+	if w.state == .Counting { 	// writing it down, facing the player
+		dx, dz := cam.pos.x - w.x, cam.pos.z - w.z
+		if d := math.sqrt(dx * dx + dz * dz); d > 0.1 {fg.fx, fg.fz = dx / d, dz / d}
+		fg.reading = true
+	}
+	draw_figure(fg)
+}
+
+draw_sweeper :: proc() {
+	s := &state.sweeper
+	draw_figure({x = s.x, z = s.z, fx = 1, look = 0xa880, phase = s.phase, moving = true, rgb = PHONE})
+	// The broom, going from side to side ahead of them.
+	side := 0.35 * math.sin(s.phase * 0.7)
+	draw_world_line({s.x + 0.15, 1.15, s.z + 0.1}, {s.x + 0.75, 0.12, s.z + side}, CARD)
+	draw_world_box({s.x + 0.7, 0, s.z + side - 0.22}, {s.x + 0.8, 0.14, s.z + side + 0.22}, 1, CARD)
+}
+
 // Everything that stands up, drawn far to near by its distance on the ground.
 Thing :: struct {
-	kind: enum {Cartons, Phone, Bus_Stop, Person, Helper},
+	kind: enum {Cartons, Phone, Bus_Stop, Person, Helper, Warden, Sweeper},
 	i:    int,
 	dist: f32,
 }
@@ -591,7 +619,7 @@ draw_scene :: proc() {
 	draw_stadium()
 	draw_shops(game.FAR_WALL, -1)
 	draw_station()
-	things: [game.MAX_PEOPLE + game.MAX_HELPERS + 3]Thing
+	things: [game.MAX_PEOPLE + game.MAX_HELPERS + 5]Thing
 	n := 0
 	add :: proc(things: []Thing, n: ^int, t: Thing, x, z: f32) {
 		dx, dz := x - cam.pos.x, z - cam.pos.z
@@ -604,6 +632,8 @@ draw_scene :: proc() {
 	add(things[:], &n, {kind = .Cartons}, clamp(cam.pos.x, game.CARTON_X, game.CARTON_X + 2), 0.4)
 	add(things[:], &n, {kind = .Phone}, game.PHONE_X + 0.5, 0.6)
 	if g.level[.Place] > 0 {add(things[:], &n, {kind = .Bus_Stop}, BUS_STOP.x, BUS_STOP.z)}
+	if g.warden.state != .Away {add(things[:], &n, {kind = .Warden}, g.warden.x, g.warden.z)}
+	if g.sweeper.here {add(things[:], &n, {kind = .Sweeper}, g.sweeper.x, g.sweeper.z)}
 	for &p, i in g.people {if p.alive {add(things[:], &n, {kind = .Person, i = i}, p.x, p.z)}}
 	for &h, i in g.helpers {if h.alive {add(things[:], &n, {kind = .Helper, i = i}, h.x, h.z)}}
 	for i in 1 ..< n {
@@ -625,6 +655,10 @@ draw_scene :: proc() {
 			draw_phone()
 		case .Bus_Stop:
 			draw_bus_stop()
+		case .Warden:
+			draw_warden()
+		case .Sweeper:
+			draw_sweeper()
 		case .Person:
 			on := false
 			for i in lit[:lit_n] {if i == t.i {on = true}}
@@ -637,6 +671,10 @@ draw_scene :: proc() {
 	if g.phase == .Play && !g.on_phone && !g.reading && !game.over(g) {
 		// Nearest first; a line that would land on another goes under it, and past four it is not drawn.
 		said_n = 0
+		if g.warden.state == .Counting {
+			w := game.Person{x = g.warden.x, z = g.warden.z, say_t = 1, say = "One, two, three..."}
+			draw_speech(&w)
+		}
 		#reverse for t in things[:n] {if t.kind == .Person {draw_speech(&g.people[t.i])}}
 	}
 }
@@ -732,8 +770,12 @@ draw_over :: proc() {
 	text(W / 2, 98, fmt.bprintf(buf[:], "%s %s joined in.", game.commas(b[:], g.joined), "person" if g.joined == 1 else "people"), HELPER, 1, true)
 	mins := int(g.time / 60)
 	text(W / 2, 110, fmt.bprintf(buf[:], "It took %d:%02d:%02d.", mins / 60, mins % 60, int(g.time) % 60), TEXT, 1, true)
-	text(W / 2, 128, "A van has just pulled up with twenty more cartons.", DIM, 1, true)
-	text(W / 2, 148, "Press Select to go again" if remote else "Press Space or click to go again", HILITE, 1, true)
+	if g.fined > 0 {
+		c: [16]u8
+		text(W / 2, 122, fmt.bprintf(buf[:], "You were fined $%s for litter.", game.commas(c[:], g.fined)), WARDEN, 1, true)
+	}
+	text(W / 2, 138, "A van has just pulled up with twenty more cartons.", DIM, 1, true)
+	text(W / 2, 154, "Press Select to go again" if remote else "Press Space or click to go again", HILITE, 1, true)
 }
 
 draw_hud :: proc() {
@@ -797,11 +839,16 @@ draw_hud :: proc() {
 	mbuf, cbuf2: [16]u8
 	text(4, 26, fmt.bprintf(mbuf[:], "$%s", game.commas(cbuf2[:], game.cash(g))), CARD)
 	if g.ringing {text(W - 4 - 5 * 18, 26, "The phone is ringing", PHONE)}
+	if g.warden.state == .Coming {text(W - 4 - 5 * 18, 37, "A warden is coming", WARDEN)}
 	if g.on_phone {
 		draw_catalogue()
 		return
 	}
-	if g.message != "" {
+	if g.fine_t > 0 {
+		fa: [16]u8
+		fb: [64]u8
+		backed_line(H - 6, fmt.bprintf(fb[:], "Fined $%s for litter.", game.commas(fa[:], g.last_fine)), WARDEN)
+	} else if g.message != "" {
 		backed_line(H - 6, g.message, HILITE)
 	} else if d := game.describe(g); d != "" {
 		backed_line(H - 6, d, DIM)
@@ -816,10 +863,19 @@ draw_catalogue :: proc() {
 	list: [len(game.Upgrade)]game.Upgrade
 	n := game.offers(g, &list)
 	y: f32 = 58
-	for i in 0 ..= n {
-		sel := i == g.pick
+	sweep := 1 if game.sweeper_for_hire(g) else 0
+	pick := min(g.pick, n + sweep)
+	for i in 0 ..= n + sweep {
+		sel := i == pick
 		col: u32 = HILITE if sel else TEXT
-		if i == n {
+		if i < n + sweep && i == n {
+			p := game.sweep_price(g)
+			if game.cash(g) < p {col = DIM}
+			text(40, y, "A street sweeper", col)
+			nbuf, pbuf: [16]u8
+			t := fmt.bprintf(pbuf[:], "$%s", game.commas(nbuf[:], p))
+			text(W - 40 - 5 * f32(len(t)), y, t, col)
+		} else if i == n + sweep {
 			text(40, y, "Hang up", HILITE if sel else DIM)
 		} else {
 			u := list[i]
@@ -831,10 +887,14 @@ draw_catalogue :: proc() {
 			text(W - 40 - 5 * f32(len(t)), y, t, col)
 		}
 		if sel {text(30, y, ">", HILITE)}
-		y += 9.5
+		y += 9
 	}
-	if g.pick < n {
-		u := list[g.pick]
+	if sweep == 1 && pick == n {
+		sbuf: [64]u8
+		text(W / 2, 176, fmt.bprintf(sbuf[:], "There are %d flyers on the ground.", g.litter_n), TEXT, 1, true)
+	}
+	if pick < n {
+		u := list[pick]
 		text(W / 2, 176, game.CATALOGUE[u].blurb[g.level[u]], TEXT, 1, true)
 	}
 	if g.message != "" {
