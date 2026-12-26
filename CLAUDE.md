@@ -17,7 +17,7 @@
   command (6 is the action), `qa_set(handed, by_you, joined, held)` jumps ahead, `qa_level(upgrade, level)` sets an upgrade,
   `qa_count(n)` reads counts.
 - **Do not give away what the flyers say** anywhere in this repo (it is public), commit messages included, or in
-  page copy, devlogs or screenshots. It is in the vault's `Concepts/Hand Out the Flyers.md`.
+  page copy, devlogs or screenshots. It is in the vault's game note (below), "The original idea" section.
 - Vault: `/home/yermom/git/bok-of-splorr/splorr` (read `Home.md` first). Note: `Games/Canvasser of
   SPLORR!!.md`. GitHub Pages serves `main` `/docs` at
   https://playdeezgames.github.io/canvasser-of-splorr/: run `tools/pages.sh`, commit `docs/`, and push only when the
